@@ -4,17 +4,16 @@ No LLM calls: the proposer takes an injectable `generate` callable, so its
 prompt-routing and preservation guard are tested deterministically.
 """
 
-import os
-
-os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-used")
-
 import dspy
 
+from evolution.core._env import EnvKey, set_default_env
 from evolution.skills.preserving_proposer import (
     SkillPreservingProposer,
     _strip_code_fences,
     render_reflective_dataset,
 )
+
+set_default_env(EnvKey.OPENAI_API_KEY, "sk-test-not-used")
 
 SKILL = "---\nname: x\n---\n\n# Doc\n\n## Procedure\n\n1. step one\n2. step two\n" + (
     "detail line\n" * 40

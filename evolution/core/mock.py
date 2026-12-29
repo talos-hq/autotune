@@ -15,6 +15,7 @@ from __future__ import annotations
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.constraints import ArtifactType
 from evolution.core.dataset_builder import EvalDataset, EvalExample
 
 
@@ -27,15 +28,17 @@ class MockDatasetBuilder:
     def generate(
         self,
         artifact_text: str,
-        artifact_type: str = "skill",
+        artifact_type: ArtifactType | str = ArtifactType.SKILL,
         num_cases: int | None = None,
     ) -> EvalDataset:
         n = num_cases or self.config.eval_dataset_size
+        resolved_type = ArtifactType.parse(artifact_type)
+        type_label = resolved_type.value if resolved_type is not None else str(artifact_type)
         words = [w.strip(".,:#*-`()[]\"'") for w in artifact_text.split() if len(w) > 4]
 
         examples = [
             EvalExample(
-                task_input=f"[mock] Apply the {artifact_type} to case #{i}.",
+                task_input=f"[mock] Apply the {type_label} to case #{i}.",
                 expected_behavior=(
                     "[mock rubric] A good response should reference "
                     + (" ".join(words[i : i + 6]) or "the documented procedure")

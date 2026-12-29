@@ -1,6 +1,6 @@
 """Tests for skill module loading and parsing."""
 
-from evolution.skills.skill_module import load_skill, reassemble_skill
+from evolution.skills.skill_module import SkillDocument, load_skill, reassemble_skill
 
 SAMPLE_SKILL = """---
 name: test-skill
@@ -32,32 +32,33 @@ class TestLoadSkill:
         skill_file.write_text(SAMPLE_SKILL)
         skill = load_skill(skill_file)
 
-        assert skill["name"] == "test-skill"
-        assert skill["description"] == "A skill for testing things"
-        assert "version: 1.0.0" in skill["frontmatter"]
+        assert isinstance(skill, SkillDocument)
+        assert skill.name == "test-skill"
+        assert skill.description == "A skill for testing things"
+        assert "version: 1.0.0" in skill.frontmatter
 
     def test_parses_body(self, tmp_path):
         skill_file = tmp_path / "SKILL.md"
         skill_file.write_text(SAMPLE_SKILL)
         skill = load_skill(skill_file)
 
-        assert "# Test Skill" in skill["body"]
-        assert "## Procedure" in skill["body"]
-        assert "Don't forget" in skill["body"]
+        assert "# Test Skill" in skill.body
+        assert "## Procedure" in skill.body
+        assert "Don't forget" in skill.body
 
     def test_raw_contains_everything(self, tmp_path):
         skill_file = tmp_path / "SKILL.md"
         skill_file.write_text(SAMPLE_SKILL)
         skill = load_skill(skill_file)
 
-        assert skill["raw"] == SAMPLE_SKILL
+        assert skill.raw == SAMPLE_SKILL
 
     def test_path_is_stored(self, tmp_path):
         skill_file = tmp_path / "SKILL.md"
         skill_file.write_text(SAMPLE_SKILL)
         skill = load_skill(skill_file)
 
-        assert skill["path"] == skill_file
+        assert skill.path == skill_file
 
 
 class TestReassembleSkill:
@@ -66,7 +67,7 @@ class TestReassembleSkill:
         skill_file.write_text(SAMPLE_SKILL)
         skill = load_skill(skill_file)
 
-        reassembled = reassemble_skill(skill["frontmatter"], skill["body"])
+        reassembled = reassemble_skill(skill.frontmatter, skill.body)
         assert "---" in reassembled
         assert "name: test-skill" in reassembled
         assert "# Test Skill" in reassembled

@@ -27,7 +27,10 @@ from evolution.core.external_importers import (
     VALID_DIFFICULTIES,
     ClaudeCodeImporter,
     CopilotImporter,
+    Difficulty,
     HermesSessionImporter,
+    ImportedMessage,
+    ImportSource,
     RelevanceFilter,
     _contains_secret,
     _is_relevant_to_skill,
@@ -204,13 +207,14 @@ class TestScoringJsonParser:
     def test_clean_json(self):
         result = _parse_scoring_json('{"relevant": true, "difficulty": "easy"}')
         assert result is not None
-        assert result["relevant"] is True
+        assert result.relevant is True
+        assert result.difficulty == "easy"
 
     def test_json_in_markdown(self):
         text = 'Here is my assessment:\n```json\n{"relevant": false}\n```'
         result = _parse_scoring_json(text)
         assert result is not None
-        assert result["relevant"] is False
+        assert result.relevant is False
 
     def test_json_with_surrounding_text(self):
         text = (
@@ -218,7 +222,7 @@ class TestScoringJsonParser:
         )
         result = _parse_scoring_json(text)
         assert result is not None
-        assert result["category"] == "sorting"
+        assert result.category == "sorting"
 
     def test_no_json_returns_none(self):
         assert _parse_scoring_json("This is just plain text with no JSON") is None
@@ -227,15 +231,13 @@ class TestScoringJsonParser:
         assert _parse_scoring_json("{broken json: ???}") is None
 
     def test_direct_parse_fast_path(self):
-        """Clean JSON should be parsed directly without regex fallback."""
+        """Clean JSON with nested extra fields should parse directly."""
         result = _parse_scoring_json('{"relevant": true, "nested": {"key": "val"}}')
         assert result is not None
-        assert result["relevant"] is True
-        # Nested objects work via direct parse but would fail regex
-        assert result["nested"]["key"] == "val"
+        assert result.relevant is True
 
     def test_non_dict_json_returns_none(self):
-        """A JSON array or string should return None (we need a dict)."""
+        """A JSON array or string should return None (we need an object)."""
         assert _parse_scoring_json("[1, 2, 3]") is None
         assert _parse_scoring_json('"just a string"') is None
 
@@ -244,8 +246,8 @@ class TestScoringJsonParser:
         text = 'Here: {"relevant": true, "expected_behavior": "handle {edge} cases"}'
         result = _parse_scoring_json(text)
         assert result is not None
-        assert result["relevant"] is True
-        assert "{edge}" in result["expected_behavior"]
+        assert result.relevant is True
+        assert "{edge}" in result.expected_behavior
 
     def test_empty_string_returns_none(self):
         assert _parse_scoring_json("") is None
@@ -292,9 +294,9 @@ class TestClaudeCodeImporter:
 
         # 1 valid message (second too short, third has secret)
         assert len(messages) == 1
-        assert messages[0]["task_input"] == "sort my slack messages by topic"
-        assert messages[0]["source"] == "claude-code"
-        assert messages[0]["project"] == "/test"
+        assert messages[0].task_input == "sort my slack messages by topic"
+        assert messages[0].source is ImportSource.CLAUDE_CODE
+        assert messages[0].project == "/test"
 
     def test_handles_missing_file(self, tmp_path):
         with patch.object(ClaudeCodeImporter, "HISTORY_PATH", tmp_path / "nonexistent.jsonl"):
@@ -397,13 +399,13 @@ class TestCopilotImporter:
             messages = CopilotImporter.extract_messages()
 
         assert len(messages) == 2
-        assert messages[0]["task_input"] == "sort these emails into categories for the team"
+        assert messages[0].task_input == "sort these emails into categories for the team"
         assert (
-            messages[0]["assistant_response"]
+            messages[0].assistant_response
             == "I'll categorize your emails into the following topics..."
         )
-        assert messages[0]["source"] == "copilot"
-        assert messages[0]["project"] == "/Users/test/project"
+        assert messages[0].source is ImportSource.COPILOT
+        assert messages[0].project == "/Users/test/project"
 
     def test_filters_secrets_from_copilot(self, tmp_path):
         session_dir = tmp_path / "session-state" / "test-session-2"
@@ -469,9 +471,9 @@ class TestCopilotImporter:
             messages = CopilotImporter.extract_messages()
 
         assert len(messages) == 1
-        assert "\n" in messages[0]["assistant_response"]
-        assert "First" in messages[0]["assistant_response"]
-        assert "chunks" in messages[0]["assistant_response"]
+        assert "\n" in messages[0].assistant_response
+        assert "First" in messages[0].assistant_response
+        assert "chunks" in messages[0].assistant_response
 
     def test_empty_events_file(self, tmp_path):
         session_dir = tmp_path / "session-state" / "s1"
@@ -550,11 +552,11 @@ class TestHermesSessionImporter:
             msgs = HermesSessionImporter.extract_messages()
 
         assert len(msgs) == 2
-        assert msgs[0]["task_input"] == "Fix the bug in auth.py"
-        assert msgs[0]["assistant_response"] == "I found the issue and fixed it."
-        assert msgs[0]["source"] == "hermes"
-        assert msgs[1]["task_input"] == "Now run the tests"
-        assert msgs[1]["assistant_response"] == "All 42 tests passed."
+        assert msgs[0].task_input == "Fix the bug in auth.py"
+        assert msgs[0].assistant_response == "I found the issue and fixed it."
+        assert msgs[0].source is ImportSource.HERMES
+        assert msgs[1].task_input == "Now run the tests"
+        assert msgs[1].assistant_response == "All 42 tests passed."
 
     def test_skips_short_messages(self, tmp_path):
         session = {
@@ -605,7 +607,7 @@ class TestHermesSessionImporter:
         with patch.object(HermesSessionImporter, "SESSION_DIR", tmp_path):
             msgs = HermesSessionImporter.extract_messages()
         assert len(msgs) == 1
-        assert msgs[0]["assistant_response"] == ""
+        assert msgs[0].assistant_response == ""
 
     def test_respects_limit(self, tmp_path):
         session = {
@@ -675,12 +677,15 @@ class TestRelevanceFilter:
         )
 
         messages = [
-            {"task_input": "sort these messages by topic", "source": "claude-code"},
-            {
-                "task_input": "categorize my emails please",
-                "source": "copilot",
-                "assistant_response": "Sure!",
-            },
+            ImportedMessage(
+                task_input="sort these messages by topic",
+                source=ImportSource.CLAUDE_CODE,
+            ),
+            ImportedMessage(
+                task_input="categorize my emails please",
+                source=ImportSource.COPILOT,
+                assistant_response="Sure!",
+            ),
         ]
 
         examples = rf.filter_and_score(
@@ -704,7 +709,10 @@ class TestRelevanceFilter:
         rf.scorer.return_value = SimpleNamespace(scoring='{"relevant": false}')
 
         messages = [
-            {"task_input": "deploy the app to production", "source": "claude-code"},
+            ImportedMessage(
+                task_input="deploy the app to production",
+                source=ImportSource.CLAUDE_CODE,
+            ),
         ]
 
         examples = rf.filter_and_score(
@@ -720,7 +728,10 @@ class TestRelevanceFilter:
         rf.scorer.return_value = SimpleNamespace(scoring="I cannot determine relevance right now")
 
         messages = [
-            {"task_input": "sort these messages by topic please", "source": "claude-code"},
+            ImportedMessage(
+                task_input="sort these messages by topic please",
+                source=ImportSource.CLAUDE_CODE,
+            ),
         ]
 
         examples = rf.filter_and_score(
@@ -738,7 +749,10 @@ class TestRelevanceFilter:
         )
 
         messages = [
-            {"task_input": f"categorize message number {i} into topics", "source": "claude-code"}
+            ImportedMessage(
+                task_input=f"categorize message number {i} into topics",
+                source=ImportSource.CLAUDE_CODE,
+            )
             for i in range(20)
         ]
 
@@ -754,7 +768,10 @@ class TestRelevanceFilter:
         rf.scorer = MagicMock(side_effect=RuntimeError("API timeout"))
 
         messages = [
-            {"task_input": "sort these messages by topic please", "source": "claude-code"},
+            ImportedMessage(
+                task_input="sort these messages by topic please",
+                source=ImportSource.CLAUDE_CODE,
+            ),
         ]
 
         # Should not raise — errors are caught and counted
@@ -773,7 +790,10 @@ class TestBuildDataset:
     def test_builds_dataset_with_splits(self, tmp_path):
         """Verify end-to-end: import -> filter -> split -> save."""
         mock_messages = [
-            {"task_input": f"categorize batch {i} into topics", "source": "claude-code"}
+            ImportedMessage(
+                task_input=f"categorize batch {i} into topics",
+                source=ImportSource.CLAUDE_CODE,
+            )
             for i in range(10)
         ]
 
@@ -827,7 +847,9 @@ class TestBuildDataset:
         assert len(dataset.all_examples) == 0
 
     def test_no_relevant_examples_returns_empty_dataset(self, tmp_path):
-        mock_messages = [{"task_input": "deploy the app", "source": "claude-code"}]
+        mock_messages = [
+            ImportedMessage(task_input="deploy the app", source=ImportSource.CLAUDE_CODE)
+        ]
 
         with (
             patch.object(ClaudeCodeImporter, "extract_messages", return_value=mock_messages),
@@ -844,13 +866,18 @@ class TestBuildDataset:
         assert len(dataset.all_examples) == 0
 
     def test_multiple_sources(self, tmp_path):
-        cc_msgs = [{"task_input": "sort from claude code session", "source": "claude-code"}]
+        cc_msgs = [
+            ImportedMessage(
+                task_input="sort from claude code session",
+                source=ImportSource.CLAUDE_CODE,
+            )
+        ]
         cp_msgs = [
-            {
-                "task_input": "sort from copilot session",
-                "source": "copilot",
-                "assistant_response": "ok",
-            }
+            ImportedMessage(
+                task_input="sort from copilot session",
+                source=ImportSource.COPILOT,
+                assistant_response="ok",
+            )
         ]
 
         all_examples = [
@@ -1064,10 +1091,10 @@ class TestValidateEvalExample:
             category="sorting",
         )
         assert result is not None
-        assert result["task_input"] == "sort these messages by topic"
-        assert result["expected_behavior"] == "group by theme"
-        assert result["difficulty"] == "easy"
-        assert result["category"] == "sorting"
+        assert result.task_input == "sort these messages by topic"
+        assert result.expected_behavior == "group by theme"
+        assert result.difficulty is Difficulty.EASY
+        assert result.category == "sorting"
 
     def test_empty_task_input_returns_none(self):
         assert _validate_eval_example("", "behavior", "easy", "cat") is None
@@ -1090,64 +1117,64 @@ class TestValidateEvalExample:
     def test_invalid_difficulty_defaults_to_medium(self):
         result = _validate_eval_example("task", "behavior", "impossible", "cat")
         assert result is not None
-        assert result["difficulty"] == "medium"
+        assert result.difficulty is Difficulty.MEDIUM
 
     def test_empty_difficulty_defaults_to_medium(self):
         result = _validate_eval_example("task", "behavior", "", "cat")
         assert result is not None
-        assert result["difficulty"] == "medium"
+        assert result.difficulty is Difficulty.MEDIUM
 
     def test_none_difficulty_defaults_to_medium(self):
         result = _validate_eval_example("task", "behavior", None, "cat")
         assert result is not None
-        assert result["difficulty"] == "medium"
+        assert result.difficulty is Difficulty.MEDIUM
 
     def test_difficulty_case_insensitive(self):
         result = _validate_eval_example("task", "behavior", "HARD", "cat")
         assert result is not None
-        assert result["difficulty"] == "hard"
+        assert result.difficulty is Difficulty.HARD
 
     def test_difficulty_stripped(self):
         result = _validate_eval_example("task", "behavior", "  easy  ", "cat")
         assert result is not None
-        assert result["difficulty"] == "easy"
+        assert result.difficulty is Difficulty.EASY
 
     def test_all_valid_difficulties_accepted(self):
         for diff in VALID_DIFFICULTIES:
             result = _validate_eval_example("task", "behavior", diff, "cat")
             assert result is not None
-            assert result["difficulty"] == diff
+            assert result.difficulty.value == diff
 
     def test_empty_category_defaults_to_general(self):
         result = _validate_eval_example("task", "behavior", "easy", "")
         assert result is not None
-        assert result["category"] == "general"
+        assert result.category == "general"
 
     def test_none_category_defaults_to_general(self):
         result = _validate_eval_example("task", "behavior", "easy", None)
         assert result is not None
-        assert result["category"] == "general"
+        assert result.category == "general"
 
     def test_whitespace_category_defaults_to_general(self):
         result = _validate_eval_example("task", "behavior", "easy", "   ")
         assert result is not None
-        assert result["category"] == "general"
+        assert result.category == "general"
 
     def test_task_input_capped_at_2000_chars(self):
         long_input = "x" * 5000
         result = _validate_eval_example(long_input, "behavior", "easy", "cat")
         assert result is not None
-        assert len(result["task_input"]) == 2000
+        assert len(result.task_input) == 2000
 
     def test_expected_behavior_stripped(self):
         result = _validate_eval_example("task", "  behavior with spaces  ", "easy", "cat")
         assert result is not None
-        assert result["expected_behavior"] == "behavior with spaces"
+        assert result.expected_behavior == "behavior with spaces"
 
     def test_category_stripped(self):
         result = _validate_eval_example("task", "behavior", "easy", "  sorting  ")
         assert result is not None
-        assert result["category"] == "sorting"
+        assert result.category == "sorting"
 
 
 class TestValidationIntegration:
@@ -1171,7 +1198,10 @@ class TestValidationIntegration:
         )
 
         messages = [
-            {"task_input": "sort these messages by topic", "source": "claude-code"},
+            ImportedMessage(
+                task_input="sort these messages by topic",
+                source=ImportSource.CLAUDE_CODE,
+            ),
         ]
 
         examples = rf.filter_and_score(
@@ -1190,7 +1220,10 @@ class TestValidationIntegration:
         )
 
         messages = [
-            {"task_input": "sort these messages by topic", "source": "claude-code"},
+            ImportedMessage(
+                task_input="sort these messages by topic",
+                source=ImportSource.CLAUDE_CODE,
+            ),
         ]
 
         examples = rf.filter_and_score(
@@ -1199,36 +1232,15 @@ class TestValidationIntegration:
         assert len(examples) == 1
         assert examples[0].difficulty == "medium"
 
-    def test_missing_source_field_drops_message(self, mock_dspy):
-        """Messages missing 'source' key are dropped before scoring."""
-        rf = RelevanceFilter.__new__(RelevanceFilter)
-        rf.model = "test-model"
-
-        rf.scorer = MagicMock()
-        rf.scorer.return_value = SimpleNamespace(
-            scoring='{"relevant": true, "expected_behavior": "test", "difficulty": "easy", "category": "test"}'
-        )
-
-        messages = [
-            {"task_input": "sort these messages by topic"},  # missing source
-            {"task_input": "categorize emails", "source": "claude-code"},
-        ]
-
-        examples = rf.filter_and_score(
-            messages, "categorize", "Sort text into topics. Categorize content.", max_examples=10
-        )
-        assert len(examples) == 1
-        assert examples[0].source == "claude-code"
-
     def test_missing_task_input_drops_message(self, mock_dspy):
-        """Messages missing 'task_input' are dropped before scoring."""
+        """Messages with empty task_input are dropped before scoring."""
         rf = RelevanceFilter.__new__(RelevanceFilter)
         rf.model = "test-model"
 
         rf.scorer = MagicMock()
 
         messages = [
-            {"source": "claude-code"},  # missing task_input
+            ImportedMessage(task_input="", source=ImportSource.CLAUDE_CODE),
         ]
 
         examples = rf.filter_and_score(
@@ -1244,7 +1256,7 @@ class TestMinDatasetSizeWarning:
 
     def test_small_dataset_still_returned(self, tmp_path):
         """Even with < MIN_DATASET_SIZE examples, a dataset is still returned."""
-        mock_messages = [{"task_input": "sort stuff", "source": "claude-code"}]
+        mock_messages = [ImportedMessage(task_input="sort stuff", source=ImportSource.CLAUDE_CODE)]
         mock_examples = [
             EvalExample(
                 task_input="sort stuff",
@@ -1289,7 +1301,10 @@ class TestCLI:
             ClaudeCodeImporter,
             "extract_messages",
             return_value=[
-                {"task_input": "hello with enough length", "source": "claude-code"},
+                ImportedMessage(
+                    task_input="hello with enough length",
+                    source=ImportSource.CLAUDE_CODE,
+                ),
             ],
         ):
             runner = CliRunner()
@@ -1317,7 +1332,10 @@ class TestCLI:
                 ClaudeCodeImporter,
                 "extract_messages",
                 return_value=[
-                    {"task_input": "hello with enough length", "source": "claude-code"},
+                    ImportedMessage(
+                        task_input="hello with enough length",
+                        source=ImportSource.CLAUDE_CODE,
+                    ),
                 ],
             ),
         ):

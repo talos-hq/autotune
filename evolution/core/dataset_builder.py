@@ -6,18 +6,108 @@ B) SessionDB mining — extract real usage patterns and score with LLM-as-judge
 C) Golden sets — hand-curated JSONL files
 """
 
+from __future__ import annotations
+
 import json
 import random
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TypedDict
 
 import dspy
 
 from evolution.core.config import EvolutionConfig
+from evolution.core.constraints import ArtifactType
 
 
-@dataclass
+class DatasetSplit(Enum):
+    """Named evaluation dataset splits."""
+
+    TRAIN = "train"
+    VAL = "val"
+    HOLDOUT = "holdout"
+
+    @classmethod
+    def parse(cls, value: DatasetSplit | str) -> DatasetSplit:
+        if isinstance(value, cls):
+            return value
+        for member in cls:
+            if member.value == value:
+                return member
+        raise ValueError(f"Unknown dataset split: {value!r}")
+
+
+class EvalExampleJson(TypedDict):
+    """Wire JSON schema for a single JSONL evaluation example."""
+
+    task_input: str
+    expected_behavior: str
+    difficulty: str
+    category: str
+    source: str
+
+
+def parse_eval_example(raw: Mapping[str, object]) -> EvalExample:
+    """Parse a raw JSON mapping into a typed EvalExample at the serialization edge."""
+    task_input = raw.get("task_input")
+    expected_behavior = raw.get("expected_behavior")
+    difficulty = raw.get("difficulty")
+    category = raw.get("category")
+    source = raw.get("source")
+    return EvalExample(
+        task_input="" if task_input is None else str(task_input),
+        expected_behavior="" if expected_behavior is None else str(expected_behavior),
+        difficulty="medium" if difficulty is None else str(difficulty),
+        category="general" if category is None else str(category),
+        source="synthetic" if source is None else str(source),
+    )
+
+
+def parse_eval_example_line(line: str) -> EvalExample:
+    """Parse one JSONL line into an EvalExample at the file-reading edge."""
+    loaded: object = json.loads(line)
+    if not isinstance(loaded, dict):
+        raise ValueError("Expected JSON object for EvalExample")
+    return parse_eval_example(loaded)
+
+
+def parse_generated_cases(raw_text: str) -> list[EvalExample]:
+    """Parse an LLM JSON array of synthetic test cases at the model-output edge."""
+    try:
+        cases_raw: object = json.loads(raw_text)
+    except json.JSONDecodeError:
+        match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+        if not match:
+            raise ValueError(f"Could not parse test cases from LLM output: {raw_text[:200]}")
+        cases_raw = json.loads(match.group())
+
+    if not isinstance(cases_raw, list):
+        raise ValueError(f"Expected JSON array of test cases, got {type(cases_raw).__name__}")
+
+    examples: list[EvalExample] = []
+    for item in cases_raw:
+        if not isinstance(item, dict):
+            continue
+        task_input = item.get("task_input")
+        expected_behavior = item.get("expected_behavior")
+        if not task_input or not expected_behavior:
+            continue
+        examples.append(
+            EvalExample(
+                task_input=str(task_input),
+                expected_behavior=str(expected_behavior),
+                difficulty=str(item.get("difficulty") or "medium"),
+                category=str(item.get("category") or "general"),
+                source="synthetic",
+            )
+        )
+    return examples
+
+
+@dataclass(frozen=True, slots=True)
 class EvalExample:
     """A single evaluation example."""
 
@@ -27,7 +117,7 @@ class EvalExample:
     category: str = "general"  # Category for stratified eval
     source: str = "synthetic"  # synthetic, sessiondb, golden
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> EvalExampleJson:
         return {
             "task_input": self.task_input,
             "expected_behavior": self.expected_behavior,
@@ -37,8 +127,8 @@ class EvalExample:
         }
 
     @classmethod
-    def from_dict(cls, d: dict) -> "EvalExample":
-        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+    def from_dict(cls, d: Mapping[str, object]) -> EvalExample:
+        return parse_eval_example(d)
 
 
 @dataclass
@@ -53,36 +143,49 @@ class EvalDataset:
     def all_examples(self) -> list[EvalExample]:
         return self.train + self.val + self.holdout
 
-    def save(self, path: Path):
+    def examples_for(self, split: DatasetSplit) -> list[EvalExample]:
+        if split is DatasetSplit.TRAIN:
+            return self.train
+        if split is DatasetSplit.VAL:
+            return self.val
+        return self.holdout
+
+    def set_split(self, split: DatasetSplit, examples: list[EvalExample]) -> None:
+        if split is DatasetSplit.TRAIN:
+            self.train = examples
+        elif split is DatasetSplit.VAL:
+            self.val = examples
+        else:
+            self.holdout = examples
+
+    def save(self, path: Path) -> None:
         """Save dataset splits to JSONL files."""
         path.mkdir(parents=True, exist_ok=True)
-        for split_name, split_data in [
-            ("train", self.train),
-            ("val", self.val),
-            ("holdout", self.holdout),
-        ]:
-            with open(path / f"{split_name}.jsonl", "w") as f:
-                for ex in split_data:
+        for split in DatasetSplit:
+            with open(path / f"{split.value}.jsonl", "w") as f:
+                for ex in self.examples_for(split):
                     f.write(json.dumps(ex.to_dict()) + "\n")
 
     @classmethod
-    def load(cls, path: Path) -> "EvalDataset":
+    def load(cls, path: Path) -> EvalDataset:
         """Load dataset splits from JSONL files."""
         dataset = cls()
-        for split_name in ["train", "val", "holdout"]:
-            split_file = path / f"{split_name}.jsonl"
+        for split in DatasetSplit:
+            split_file = path / f"{split.value}.jsonl"
             if split_file.exists():
-                examples = []
+                examples: list[EvalExample] = []
                 with open(split_file) as f:
                     for line in f:
                         if line.strip():
-                            examples.append(EvalExample.from_dict(json.loads(line)))
-                setattr(dataset, split_name, examples)
+                            examples.append(parse_eval_example_line(line))
+                dataset.set_split(split, examples)
         return dataset
 
-    def to_dspy_examples(self, split: str = "train") -> list[dspy.Example]:
+    def to_dspy_examples(
+        self, split: DatasetSplit | str = DatasetSplit.TRAIN
+    ) -> list[dspy.Example]:
         """Convert a split to DSPy Example objects."""
-        data = getattr(self, split)
+        data = self.examples_for(DatasetSplit.parse(split))
         return [
             dspy.Example(
                 task_input=ex.task_input,
@@ -128,12 +231,13 @@ class SyntheticDatasetBuilder:
     def generate(
         self,
         artifact_text: str,
-        artifact_type: str = "skill",
+        artifact_type: ArtifactType | str = ArtifactType.SKILL,
         num_cases: Optional[int] = None,
     ) -> EvalDataset:
         """Generate a full eval dataset with train/val/holdout splits."""
-
         n = num_cases or self.config.eval_dataset_size
+        resolved_type = ArtifactType.parse(artifact_type)
+        type_label = resolved_type.value if resolved_type is not None else str(artifact_type)
 
         # Configure DSPy to use the judge model for generation
         lm = dspy.LM(self.config.judge_model)
@@ -141,36 +245,11 @@ class SyntheticDatasetBuilder:
         with dspy.context(lm=lm):
             result = self.generator(
                 artifact_text=artifact_text,
-                artifact_type=artifact_type,
+                artifact_type=type_label,
                 num_cases=n,
             )
 
-        # Parse the generated test cases
-        try:
-            cases_raw = json.loads(result.test_cases)
-        except json.JSONDecodeError:
-            # Try to extract JSON from the response
-            import re
-
-            match = re.search(r"\[.*\]", result.test_cases, re.DOTALL)
-            if match:
-                cases_raw = json.loads(match.group())
-            else:
-                raise ValueError(
-                    f"Could not parse test cases from LLM output: {result.test_cases[:200]}"
-                )
-
-        examples = [
-            EvalExample(
-                task_input=str(c.get("task_input") or ""),
-                expected_behavior=str(c.get("expected_behavior") or ""),
-                difficulty=str(c.get("difficulty") or "medium"),
-                category=str(c.get("category") or "general"),
-                source="synthetic",
-            )
-            for c in cases_raw
-            if isinstance(c, dict) and c.get("task_input") and c.get("expected_behavior")
-        ]
+        examples = parse_generated_cases(str(result.test_cases))
 
         # Shuffle and split
         random.shuffle(examples)
@@ -191,7 +270,7 @@ class GoldenDatasetLoader:
     @staticmethod
     def load(path: Path) -> EvalDataset:
         """Load a golden dataset. If no splits exist, auto-split the single file."""
-        if (path / "train.jsonl").exists():
+        if (path / f"{DatasetSplit.TRAIN.value}.jsonl").exists():
             return EvalDataset.load(path)
 
         # Single file — auto-split
@@ -199,11 +278,11 @@ class GoldenDatasetLoader:
         if not golden_file.exists():
             raise FileNotFoundError(f"No golden dataset found at {golden_file}")
 
-        examples = []
+        examples: list[EvalExample] = []
         with open(golden_file) as f:
             for line in f:
                 if line.strip():
-                    examples.append(EvalExample.from_dict(json.loads(line)))
+                    examples.append(parse_eval_example_line(line))
 
         random.shuffle(examples)
         n = len(examples)

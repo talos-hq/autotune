@@ -8,19 +8,19 @@ gates → holdout scoring → metrics → output files). Run before spending mon
 """
 
 import json
-import os
 from pathlib import Path
-
-os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-used")
 
 import dspy
 
+from evolution.core._env import EnvKey, set_default_env
 from evolution.core.config import EvolutionConfig
 from evolution.core.constraints import ConstraintValidator
 from evolution.core.mock import MockDatasetBuilder, MockOptimizer
 from evolution.skills import evolve_skill
 from evolution.skills.evolve_skill import _gepa_metric, evolve
 from evolution.skills.skill_module import SkillModule, load_skill, reassemble_skill
+
+set_default_env(EnvKey.OPENAI_API_KEY, "sk-test-not-used")
 
 SAMPLE_SKILL = """---
 name: sample-skill
@@ -191,7 +191,7 @@ def test_mock_dataset_split_sizes():
 def test_skill_structure_constraint_on_full_text(tmp_path):
     repo = _make_repo(tmp_path)
     skill = load_skill(repo / "skills" / "testing" / "sample-skill" / "SKILL.md")
-    full = reassemble_skill(skill["frontmatter"], skill["body"])
+    full = reassemble_skill(skill.frontmatter, skill.body)
     results = {
         c.constraint_name: c.passed
         for c in ConstraintValidator(EvolutionConfig()).validate_all(full, "skill")

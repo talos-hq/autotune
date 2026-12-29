@@ -5,25 +5,29 @@ where the skill text is the optimizable parameter. GEPA can then
 mutate the skill text and evaluate the results.
 """
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import dspy
 
 
-def load_skill(skill_path: Path) -> dict:
-    """Load a skill file and parse its frontmatter + body.
+@dataclass(frozen=True, slots=True)
+class SkillDocument:
+    """Parsed representation of a SKILL.md file."""
 
-    Returns:
-        {
-            "path": Path,
-            "raw": str (full file content),
-            "frontmatter": str (YAML between --- markers),
-            "body": str (markdown after frontmatter),
-            "name": str,
-            "description": str,
-        }
-    """
+    path: Path
+    raw: str
+    frontmatter: str
+    body: str
+    name: str
+    description: str
+
+
+def load_skill(skill_path: Path) -> SkillDocument:
+    """Load a skill file and parse its frontmatter + body into a SkillDocument."""
     raw = skill_path.read_text()
 
     # Parse YAML frontmatter
@@ -44,14 +48,14 @@ def load_skill(skill_path: Path) -> dict:
         elif line.strip().startswith("description:"):
             description = line.split(":", 1)[1].strip().strip("'\"")
 
-    return {
-        "path": skill_path,
-        "raw": raw,
-        "frontmatter": frontmatter,
-        "body": body,
-        "name": name,
-        "description": description,
-    }
+    return SkillDocument(
+        path=skill_path,
+        raw=raw,
+        frontmatter=frontmatter,
+        body=body,
+        name=name,
+        description=description,
+    )
 
 
 def find_skill(skill_name: str, hermes_agent_path: Path) -> Optional[Path]:

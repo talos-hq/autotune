@@ -105,12 +105,14 @@ class SkillPreservingProposer:
     def _propose(self, current: str, feedback: str) -> str:
         if self._generate is not None:
             return self._generate(current, feedback)
-        if self._predictor is None:
+        predictor = self._predictor
+        if predictor is None:
             sig = _ReviseSkill.with_instructions(_SYSTEM_PREAMBLE)
-            self._predictor = dspy.Predict(sig)
+            predictor = dspy.Predict(sig)
+            self._predictor = predictor
         # Runs inside GEPA's reflection_lm context (it sets the LM before
         # calling the proposer), so no LM needs to be passed here.
-        pred = self._predictor(current_skill=current, feedback_examples=feedback)
+        pred = predictor(current_skill=current, feedback_examples=feedback)
         return pred.revised_skill
 
     def _guard(self, current: str, proposal: str) -> str:
