@@ -38,7 +38,7 @@ class MockDatasetBuilder:
                 task_input=f"[mock] Apply the {artifact_type} to case #{i}.",
                 expected_behavior=(
                     "[mock rubric] A good response should reference "
-                    + (" ".join(words[i: i + 6]) or "the documented procedure")
+                    + (" ".join(words[i : i + 6]) or "the documented procedure")
                     + "."
                 ),
                 difficulty=["easy", "medium", "hard"][i % 3],
@@ -52,8 +52,8 @@ class MockDatasetBuilder:
         n_val = max(1, int(n * self.config.val_ratio))
         return EvalDataset(
             train=examples[:n_train],
-            val=examples[n_train: n_train + n_val],
-            holdout=examples[n_train + n_val:],
+            val=examples[n_train : n_train + n_val],
+            holdout=examples[n_train + n_val :],
         )
 
 

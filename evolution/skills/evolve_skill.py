@@ -12,8 +12,8 @@ runs the full plumbing end to end:
 import json
 import sys
 import time
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import click
@@ -22,18 +22,18 @@ from rich.console import Console
 from rich.table import Table
 
 from evolution.core.config import EvolutionConfig, resolve_hermes_agent_path
-from evolution.core.dataset_builder import SyntheticDatasetBuilder, EvalDataset, GoldenDatasetLoader
+from evolution.core.constraints import ConstraintValidator
+from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder
 from evolution.core.external_importers import build_dataset_from_external
 from evolution.core.fitness import skill_fitness_metric
-from evolution.core.constraints import ConstraintValidator
 from evolution.core.mock import MockDatasetBuilder, MockOptimizer, mock_forward_text
+from evolution.skills.preserving_proposer import SkillPreservingProposer
 from evolution.skills.skill_module import (
     SkillModule,
-    load_skill,
     find_skill,
+    load_skill,
     reassemble_skill,
 )
-from evolution.skills.preserving_proposer import SkillPreservingProposer
 
 console = Console()
 
@@ -78,15 +78,22 @@ def evolve(
 
     # ── 1. Find and load the skill ──────────────────────────────────────
     mode = "MOCK (no API calls)" if mock else "real"
-    console.print(f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]  [dim]({mode})[/dim]\n")
+    console.print(
+        f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]  [dim]({mode})[/dim]\n"
+    )
 
-    skill_path = find_skill(skill_name, config.hermes_agent_path)
+    hermes_path = config.hermes_agent_path
+    if hermes_path is None:
+        console.print("[red]✗ Could not resolve hermes-agent repository path[/red]")
+        sys.exit(1)
+
+    skill_path = find_skill(skill_name, hermes_path)
     if not skill_path:
-        console.print(f"[red]✗ Skill '{skill_name}' not found in {config.hermes_agent_path / 'skills'}[/red]")
+        console.print(f"[red]✗ Skill '{skill_name}' not found in {hermes_path / 'skills'}[/red]")
         sys.exit(1)
 
     skill = load_skill(skill_path)
-    console.print(f"  Loaded: {skill_path.relative_to(config.hermes_agent_path)}")
+    console.print(f"  Loaded: {skill_path.relative_to(hermes_path)}")
     console.print(f"  Name: {skill['name']}")
     console.print(f"  Size: {len(skill['raw']):,} chars")
     console.print(f"  Description: {skill['description'][:80]}...")
@@ -102,7 +109,9 @@ def evolve(
     baseline_full = reassemble_skill(skill["frontmatter"], skill["body"])
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
-    console.print(f"\n[bold]Building evaluation dataset[/bold] (source: {'mock' if mock else eval_source})")
+    console.print(
+        f"\n[bold]Building evaluation dataset[/bold] (source: {'mock' if mock else eval_source})"
+    )
 
     if mock:
         dataset = MockDatasetBuilder(config).generate(
@@ -142,7 +151,9 @@ def evolve(
         console.print("[red]✗ Specify --dataset-path or use --eval-source synthetic[/red]")
         sys.exit(1)
 
-    console.print(f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout")
+    console.print(
+        f"  Split: {len(dataset.train)} train / {len(dataset.val)} val / {len(dataset.holdout)} holdout"
+    )
 
     # ── 3. Validate constraints on baseline ─────────────────────────────
     console.print("\n[bold]Validating baseline constraints[/bold]")
@@ -180,7 +191,9 @@ def evolve(
         console.print(f"  Instruction proposer: {proposer_name}")
 
         # ── 5. Run optimization ─────────────────────────────────────────
-        console.print(f"\n[bold cyan]Running GEPA optimization ({iterations} iterations)...[/bold cyan]\n")
+        console.print(
+            f"\n[bold cyan]Running GEPA optimization ({iterations} iterations)...[/bold cyan]\n"
+        )
         # Unique per-run dir: GEPA RESUMES from a log_dir it has seen before,
         # which would silently replay an earlier run's candidate instead of
         # optimizing (observed: 0 rollouts, stale evolved text).
@@ -201,7 +214,9 @@ def evolve(
             optimizer_name = "gepa"
             optimized_module = optimizer.compile(baseline_module, trainset=trainset, valset=valset)
         except Exception as e:
-            console.print(f"[yellow]GEPA unavailable ({type(e).__name__}: {e}) — falling back to MIPROv2[/yellow]")
+            console.print(
+                f"[yellow]GEPA unavailable ({type(e).__name__}: {e}) — falling back to MIPROv2[/yellow]"
+            )
             optimizer = dspy.MIPROv2(metric=_gepa_metric, auto="light")
             optimizer_name = "miprov2"
             optimized_module = optimizer.compile(baseline_module, trainset=trainset)
@@ -210,11 +225,13 @@ def evolve(
     console.print(f"\n  Optimization completed in {elapsed:.1f}s")
 
     # ── 6. Extract evolved skill text ───────────────────────────────────
-    evolved_body = optimized_module.skill_text
+    evolved_body = str(optimized_module.skill_text)
     evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
     changed = evolved_body.strip() != skill["body"].strip()
     if not changed:
-        console.print("[yellow]⚠ Optimizer produced no change to the skill text (baseline == evolved)[/yellow]")
+        console.print(
+            "[yellow]⚠ Optimizer produced no change to the skill text (baseline == evolved)[/yellow]"
+        )
 
     # ── 7. Validate evolved skill ───────────────────────────────────────
     # A constraint the BASELINE already failed is not held against the evolved
@@ -284,10 +301,18 @@ def evolve(
     table.add_column("Evolved", justify="right")
     table.add_column("Change", justify="right")
     change_color = "green" if improvement > 0 else "red"
-    table.add_row("Holdout Score", f"{avg_baseline:.3f}", f"{avg_evolved:.3f}",
-                  f"[{change_color}]{improvement:+.3f}[/{change_color}]")
-    table.add_row("Skill Size", f"{len(skill['body']):,} chars", f"{len(evolved_body):,} chars",
-                  f"{len(evolved_body) - len(skill['body']):+,} chars")
+    table.add_row(
+        "Holdout Score",
+        f"{avg_baseline:.3f}",
+        f"{avg_evolved:.3f}",
+        f"[{change_color}]{improvement:+.3f}[/{change_color}]",
+    )
+    table.add_row(
+        "Skill Size",
+        f"{len(skill['body']):,} chars",
+        f"{len(evolved_body):,} chars",
+        f"{len(evolved_body) - len(skill['body']):+,} chars",
+    )
     table.add_row("Optimizer", optimizer_name, "", "")
     table.add_row("Time", "", f"{elapsed:.1f}s", "")
     console.print()
@@ -335,34 +360,64 @@ def evolve(
     console.print(f"\n  Output saved to {output_dir}/")
 
     if not all_pass:
-        console.print(f"[red]✗ Evolved skill failed hard constraints: {', '.join(hard_failures)} — NOT deployable[/red]")
+        console.print(
+            f"[red]✗ Evolved skill failed hard constraints: {', '.join(hard_failures)} — NOT deployable[/red]"
+        )
     elif improvement > 0 and changed:
-        console.print(f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} "
-                      f"({improvement/max(0.001, avg_baseline)*100:+.1f}%)[/bold green]")
-        console.print(f"  Review the diff: diff {output_dir}/baseline_skill.md {output_dir}/evolved_skill.md")
+        console.print(
+            f"\n[bold green]✓ Evolution improved skill by {improvement:+.3f} "
+            f"({improvement / max(0.001, avg_baseline) * 100:+.1f}%)[/bold green]"
+        )
+        console.print(
+            f"  Review the diff: diff {output_dir}/baseline_skill.md {output_dir}/evolved_skill.md"
+        )
     else:
-        console.print(f"\n[yellow]⚠ No usable improvement (change: {improvement:+.3f}, changed: {changed})[/yellow]")
+        console.print(
+            f"\n[yellow]⚠ No usable improvement (change: {improvement:+.3f}, changed: {changed})[/yellow]"
+        )
 
 
 @click.command()
 @click.option("--skill", required=True, help="Name of the skill to evolve")
 @click.option("--iterations", default=10, help="GEPA max_full_evals (optimization budget)")
-@click.option("--eval-source", default="synthetic", type=click.Choice(["synthetic", "golden", "sessiondb"]),
-              help="Source for evaluation dataset")
+@click.option(
+    "--eval-source",
+    default="synthetic",
+    type=click.Choice(["synthetic", "golden", "sessiondb"]),
+    help="Source for evaluation dataset",
+)
 @click.option("--dataset-path", default=None, help="Path to existing eval dataset (JSONL)")
 @click.option("--optimizer-model", default="openai/gpt-4.1", help="Model for GEPA reflections")
 @click.option("--eval-model", default="openai/gpt-4.1-mini", help="Model for evaluations")
 @click.option("--hermes-repo", default=None, help="Path to hermes-agent repo")
 @click.option("--run-tests", is_flag=True, help="Run full pytest suite as constraint gate")
 @click.option("--dry-run", is_flag=True, help="Validate setup without running optimization")
-@click.option("--mock", is_flag=True, help="Zero-cost run: mock dataset + mock optimizer, no API calls")
+@click.option(
+    "--mock", is_flag=True, help="Zero-cost run: mock dataset + mock optimizer, no API calls"
+)
 @click.option("--max-skill-size", default=15_000, help="Hard size limit for a skill body (chars)")
 @click.option("--dataset-size", default=None, type=int, help="Number of eval examples to build")
-@click.option("--generic-proposer", is_flag=True,
-              help="Use dspy's default (short-instruction) proposer instead of the "
-                   "preservation-aware one. Default is preservation-aware.")
-def main(skill, iterations, eval_source, dataset_path, optimizer_model, eval_model, hermes_repo,
-         run_tests, dry_run, mock, max_skill_size, dataset_size, generic_proposer):
+@click.option(
+    "--generic-proposer",
+    is_flag=True,
+    help="Use dspy's default (short-instruction) proposer instead of the "
+    "preservation-aware one. Default is preservation-aware.",
+)
+def main(
+    skill,
+    iterations,
+    eval_source,
+    dataset_path,
+    optimizer_model,
+    eval_model,
+    hermes_repo,
+    run_tests,
+    dry_run,
+    mock,
+    max_skill_size,
+    dataset_size,
+    generic_proposer,
+):
     """Evolve a Hermes Agent skill using DSPy + GEPA optimization."""
     evolve(
         skill_name=skill,

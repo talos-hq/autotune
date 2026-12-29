@@ -5,7 +5,6 @@ where the skill text is the optimizable parameter. GEPA can then
 mutate the skill text and evaluate the results.
 """
 
-import re
 from pathlib import Path
 from typing import Optional
 
@@ -114,7 +113,8 @@ class SkillModule(dspy.Module):
     @property
     def skill_text(self) -> str:
         """The current (possibly evolved) skill text = the predictor instruction."""
-        return self.predictor.signature.instructions
+        sig = self.predictor.signature
+        return str(getattr(sig, "instructions", ""))
 
     def forward(self, task_input: str) -> dspy.Prediction:
         result = self.predictor(task_input=task_input)

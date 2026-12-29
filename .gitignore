@@ -23,6 +23,9 @@ __pycache__/
 snapshots/
 *.swo
 *.swp
+.cache/
+.pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 .vscode/

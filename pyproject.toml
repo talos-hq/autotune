@@ -42,3 +42,40 @@ include = ["evolution*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = [
+    ".cache",
+    ".overlay",
+    "datasets",
+    "generate_report.py",
+    "logs",
+    "output",
+    "reports",
+    "snapshots",
+]
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = ["E501"]
+
+[tool.basedpyright]
+typeCheckingMode = "basic"
+pythonVersion = "3.12"
+include = ["evolution", "tests"]
+exclude = [
+    "**/.venv",
+    "**/__pycache__",
+    ".cache",
+    ".overlay",
+    "datasets",
+    "logs",
+    "output",
+    "reports",
+    "snapshots",
+    "generate_report.py",
+]
+reportMissingImports = false
+reportMissingTypeStubs = false

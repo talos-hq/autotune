@@ -1,8 +1,13 @@
 """Tests for constraint validators."""
 
+import subprocess
+import sys
+from unittest.mock import patch
+
 import pytest
-from evolution.core.constraints import ConstraintValidator
+
 from evolution.core.config import EvolutionConfig
+from evolution.core.constraints import ConstraintValidator
 
 
 @pytest.fixture
@@ -96,3 +101,17 @@ class TestValidateAll:
         results = validator.validate_all("", "skill")
         failed = [r for r in results if not r.passed]
         assert len(failed) > 0
+
+
+class TestRunTestSuite:
+    def test_uses_sys_executable(self, validator, tmp_path):
+        completed = subprocess.CompletedProcess(
+            args=[sys.executable, "-m", "pytest", "tests/", "-q", "--tb=no"],
+            returncode=0,
+            stdout="1 passed\n",
+            stderr="",
+        )
+        with patch("evolution.core.constraints.subprocess.run", return_value=completed) as mock_run:
+            result = validator.run_test_suite(tmp_path)
+        assert result.passed
+        assert mock_run.call_args[0][0][0] == sys.executable
