@@ -26,7 +26,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 import dspy
 
-
 _SYSTEM_PREAMBLE = """You are editing a Hermes Agent skill document.
 
 The skill is a long, procedural reference document that an AI agent follows.

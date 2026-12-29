@@ -1,8 +1,8 @@
 """Configuration and hermes-agent repo discovery."""
 
 import os
-from pathlib import Path
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 

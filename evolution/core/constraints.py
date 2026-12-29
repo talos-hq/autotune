@@ -5,8 +5,9 @@ considered valid. Failed constraints = immediate rejection.
 """
 
 import subprocess
-from pathlib import Path
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 from evolution.core.config import EvolutionConfig
@@ -15,6 +16,7 @@ from evolution.core.config import EvolutionConfig
 @dataclass
 class ConstraintResult:
     """Result of constraint validation."""
+
     passed: bool
     constraint_name: str
     message: str
@@ -56,7 +58,7 @@ class ConstraintValidator:
         """Run the full hermes-agent test suite. Must pass 100%."""
         try:
             result = subprocess.run(
-                ["python", "-m", "pytest", "tests/", "-q", "--tb=no"],
+                [sys.executable, "-m", "pytest", "tests/", "-q", "--tb=no"],
                 capture_output=True,
                 text=True,
                 timeout=300,

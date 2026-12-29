@@ -11,16 +11,13 @@ import json
 import os
 from pathlib import Path
 
-import pytest
-
 os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-used")
 
 import dspy
 
-from evolution.core.mock import MockDatasetBuilder, MockOptimizer, mock_forward_text
-from evolution.core.constraints import ConstraintValidator
 from evolution.core.config import EvolutionConfig
-from evolution.core.fitness import skill_fitness_metric
+from evolution.core.constraints import ConstraintValidator
+from evolution.core.mock import MockDatasetBuilder, MockOptimizer
 from evolution.skills import evolve_skill
 from evolution.skills.evolve_skill import _gepa_metric, evolve
 from evolution.skills.skill_module import SkillModule, load_skill, reassemble_skill
@@ -51,24 +48,29 @@ def _make_repo(tmp_path: Path) -> Path:
 
 # ── The core defect: skill text must be the OPTIMIZABLE INSTRUCTION ──────────
 
+
 def test_skill_text_is_the_predictor_instruction():
     mod = SkillModule("PROCEDURE TEXT HERE")
     assert mod.skill_text == "PROCEDURE TEXT HERE"
     # It is literally the predictor's instruction (what GEPA mutates):
-    assert mod.predictor.signature.instructions == "PROCEDURE TEXT HERE"
+    sig = mod.predictor.signature
+    assert sig is not None
+    assert getattr(sig, "instructions") == "PROCEDURE TEXT HERE"
     # ...and NOT an input field (the upstream bug):
-    assert "skill_instructions" not in mod.predictor.signature.input_fields
+    assert "skill_instructions" not in getattr(sig, "input_fields")
 
 
 def test_mock_optimizer_changes_the_read_back_text():
     mod = SkillModule("original body")
     evolved = MockOptimizer().compile(mod)
-    assert evolved.skill_text != mod.skill_text
-    assert evolved.skill_text.startswith("original body")
-    assert "mock-evolved" in evolved.skill_text
+    evolved_text = str(evolved.skill_text)
+    assert evolved_text != mod.skill_text
+    assert evolved_text.startswith("original body")
+    assert "mock-evolved" in evolved_text
 
 
 # ── The real optimizer must still accept our kwargs (no API call) ───────────
+
 
 def test_real_gepa_constructor_accepts_our_kwargs():
     """Guards against dspy drift: GEPA must take max_full_evals + reflection_lm.
@@ -93,6 +95,7 @@ def test_optuna_available_for_miprov2_fallback():
 
 
 # ── Full pipeline, end to end, mock only ────────────────────────────────────
+
 
 def test_full_mock_pipeline_writes_outputs(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
@@ -128,8 +131,14 @@ def test_baseline_size_over_limit_is_not_gated(tmp_path, monkeypatch):
     """A skill already over the size limit must not be blocked by the size gate."""
     repo = _make_repo(tmp_path)
     monkeypatch.chdir(tmp_path)
-    evolve(skill_name="sample-skill", iterations=1, hermes_repo=str(repo), mock=True,
-           max_skill_size=10, dataset_size=6)
+    evolve(
+        skill_name="sample-skill",
+        iterations=1,
+        hermes_repo=str(repo),
+        mock=True,
+        max_skill_size=10,
+        dataset_size=6,
+    )
     run = sorted((tmp_path / "output" / "sample-skill").iterdir())[-1]
     metrics = json.loads((run / "metrics.json").read_text())
     assert metrics["constraints_passed"] is True, metrics["constraint_failures"]
@@ -145,8 +154,9 @@ def test_destructive_shrink_is_blocked(tmp_path, monkeypatch):
             return SkillModule("tiny")
 
     monkeypatch.setattr(evolve_skill, "MockOptimizer", ShrinkingOptimizer)
-    evolve(skill_name="sample-skill", iterations=1, hermes_repo=str(repo),
-           mock=True, dataset_size=6)
+    evolve(
+        skill_name="sample-skill", iterations=1, hermes_repo=str(repo), mock=True, dataset_size=6
+    )
 
     run = sorted((tmp_path / "output" / "sample-skill").iterdir())[-1]
     m = json.loads((run / "metrics.json").read_text())
@@ -159,8 +169,9 @@ def test_deployed_requires_positive_improvement(tmp_path, monkeypatch):
     """No score improvement => not recommended for deployment."""
     repo = _make_repo(tmp_path)
     monkeypatch.chdir(tmp_path)
-    evolve(skill_name="sample-skill", iterations=1, hermes_repo=str(repo),
-           mock=True, dataset_size=6)
+    evolve(
+        skill_name="sample-skill", iterations=1, hermes_repo=str(repo), mock=True, dataset_size=6
+    )
     run = sorted((tmp_path / "output" / "sample-skill").iterdir())[-1]
     m = json.loads((run / "metrics.json").read_text())
     assert m["changed"] is True
@@ -168,6 +179,7 @@ def test_deployed_requires_positive_improvement(tmp_path, monkeypatch):
 
 
 # ── Unit checks on the pieces ──────────────────────────────────────────────
+
 
 def test_mock_dataset_split_sizes():
     cfg = EvolutionConfig(eval_dataset_size=12)
@@ -180,8 +192,10 @@ def test_skill_structure_constraint_on_full_text(tmp_path):
     repo = _make_repo(tmp_path)
     skill = load_skill(repo / "skills" / "testing" / "sample-skill" / "SKILL.md")
     full = reassemble_skill(skill["frontmatter"], skill["body"])
-    results = {c.constraint_name: c.passed
-               for c in ConstraintValidator(EvolutionConfig()).validate_all(full, "skill")}
+    results = {
+        c.constraint_name: c.passed
+        for c in ConstraintValidator(EvolutionConfig()).validate_all(full, "skill")
+    }
     assert results["skill_structure"] is True
 
 

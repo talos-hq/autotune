@@ -6,19 +6,19 @@ prompt-routing and preservation guard are tested deterministically.
 
 import os
 
-import pytest
-
 os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-used")
 
 import dspy
 
 from evolution.skills.preserving_proposer import (
     SkillPreservingProposer,
-    render_reflective_dataset,
     _strip_code_fences,
+    render_reflective_dataset,
 )
 
-SKILL = "---\nname: x\n---\n\n# Doc\n\n## Procedure\n\n1. step one\n2. step two\n" + ("detail line\n" * 40)
+SKILL = "---\nname: x\n---\n\n# Doc\n\n## Procedure\n\n1. step one\n2. step two\n" + (
+    "detail line\n" * 40
+)
 
 
 def test_strip_code_fences():
@@ -36,8 +36,8 @@ def test_render_reflective_dataset():
 def test_guard_rejects_destructive_proposal():
     p = SkillPreservingProposer()
     gutted = "short summary"
-    assert p._guard(SKILL, gutted) == SKILL          # rejected -> unchanged
-    assert p._guard(SKILL, "") == SKILL               # empty -> unchanged
+    assert p._guard(SKILL, gutted) == SKILL  # rejected -> unchanged
+    assert p._guard(SKILL, "") == SKILL  # empty -> unchanged
 
 
 def test_guard_accepts_preserving_proposal():
@@ -59,7 +59,7 @@ def test_call_routes_components_and_applies_guard():
         reflective_dataset={"predictor": [{"Feedback": "add a pitfall"}]},
         components_to_update=["predictor", "missing_component"],
     )
-    assert set(out) == {"predictor"}                  # missing component skipped
+    assert set(out) == {"predictor"}  # missing component skipped
     assert out["predictor"].startswith(SKILL)
     assert "add a pitfall" in calls["feedback"]
 
