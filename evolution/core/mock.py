@@ -33,7 +33,7 @@ class MockDatasetBuilder:
     ) -> EvalDataset:
         n = num_cases or self.config.eval_dataset_size
         resolved_type = ArtifactType.parse(artifact_type)
-        type_label = resolved_type.value if resolved_type is not None else str(artifact_type)
+        type_label = resolved_type.to_wire() if resolved_type is not None else str(artifact_type)
         words = [w.strip(".,:#*-`()[]\"'") for w in artifact_text.split() if len(w) > 4]
 
         examples = [

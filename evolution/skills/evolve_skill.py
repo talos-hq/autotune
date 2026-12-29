@@ -60,13 +60,16 @@ class EvalSource(Enum):
     SESSIONDB = "sessiondb"
 
     @classmethod
-    def parse(cls, value: EvalSource | str) -> EvalSource | None:
+    def parse(cls, value: EvalSource | str) -> EvalSource | None:  # pyrighter: edge
         if isinstance(value, cls):
             return value
-        for member in cls:
-            if member.value == value:
-                return member
-        return None
+        try:
+            return cls(value)
+        except ValueError:
+            return None
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class RunMode(Enum):
@@ -74,6 +77,9 @@ class RunMode(Enum):
 
     MOCK = "mock"
     REAL = "real"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class OptimizerKind(Enum):
@@ -83,6 +89,9 @@ class OptimizerKind(Enum):
     GEPA = "gepa"
     MIPROV2 = "miprov2"
 
+    def to_wire(self) -> str:
+        return self.value
+
 
 class ProposerKind(Enum):
     """Instruction proposer used with GEPA."""
@@ -90,6 +99,9 @@ class ProposerKind(Enum):
     NA = "n/a"
     PRESERVING = "preserving"
     GENERIC = "generic"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class ConstraintMetricJson(TypedDict):
@@ -243,7 +255,7 @@ def evolve(
 ):
     """Main evolution function — orchestrates the full optimization loop."""
     resolved_source = EvalSource.parse(eval_source)
-    source_label = resolved_source.value if resolved_source is not None else str(eval_source)
+    source_label = resolved_source.to_wire() if resolved_source is not None else str(eval_source)
 
     config = EvolutionConfig(
         hermes_agent_path=resolve_hermes_agent_path(hermes_repo),
@@ -259,7 +271,7 @@ def evolve(
 
     # ── 1. Find and load the skill ──────────────────────────────────────
     run_mode = RunMode.MOCK if mock else RunMode.REAL
-    mode_label = "MOCK (no API calls)" if run_mode is RunMode.MOCK else run_mode.value
+    mode_label = "MOCK (no API calls)" if run_mode is RunMode.MOCK else run_mode.to_wire()
     console.print(
         f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]  [dim]({mode_label})[/dim]\n"
     )
@@ -372,7 +384,7 @@ def evolve(
         console.print(f"  Optimizer model: {optimizer_model}")
         console.print(f"  Eval model: {eval_model}")
         proposer_kind = ProposerKind.PRESERVING if preserving_proposer else ProposerKind.GENERIC
-        console.print(f"  Instruction proposer: {proposer_kind.value}")
+        console.print(f"  Instruction proposer: {proposer_kind.to_wire()}")
 
         # ── 5. Run optimization ─────────────────────────────────────────
         console.print(
@@ -442,7 +454,7 @@ def evolve(
             f"  [red]✗ content_shrink[/red]: {shrink_ratio:.0%} of baseline "
             f"({len(evolved_body):,}/{len(skill.body):,} chars) — below {shrink_floor:.0%} floor"
         )
-        hard_failures.append(ConstraintName.CONTENT_SHRINK.value)
+        hard_failures.append(ConstraintName.CONTENT_SHRINK.to_wire())
 
     all_pass = not hard_failures
 
@@ -494,7 +506,7 @@ def evolve(
         f"{len(evolved_body):,} chars",
         f"{len(evolved_body) - len(skill.body):+,} chars",
     )
-    table.add_row("Optimizer", optimizer_kind.value, "", "")
+    table.add_row("Optimizer", optimizer_kind.to_wire(), "", "")
     table.add_row("Time", "", f"{elapsed:.1f}s", "")
     console.print()
     console.print(table)

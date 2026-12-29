@@ -61,6 +61,25 @@ extend-exclude = [
 select = ["E", "F"]
 ignore = ["E501"]
 
+[tool.pyrighter]
+typeCheckingMode = "basic"
+pythonVersion = "3.12"
+include = ["evolution", "tests"]
+exclude = [
+    "**/.venv",
+    "**/__pycache__",
+    ".cache",
+    ".overlay",
+    "datasets",
+    "logs",
+    "output",
+    "reports",
+    "snapshots",
+    "generate_report.py",
+]
+reportMissingImports = false
+reportMissingTypeStubs = false
+
 [tool.basedpyright]
 typeCheckingMode = "basic"
 pythonVersion = "3.12"
@@ -79,3 +98,6 @@ exclude = [
 ]
 reportMissingImports = false
 reportMissingTypeStubs = false
+
+[tool.soldr.lint.pyrighter]
+with = ["rich"]

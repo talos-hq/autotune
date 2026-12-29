@@ -70,7 +70,9 @@ def _strip_code_fences(text: str) -> str:
     return t
 
 
-def render_reflective_dataset(entries: Sequence[Mapping[str, Any]], limit_each: int = 1200) -> str:
+def render_reflective_dataset(
+    entries: Sequence[Mapping[str, Any]], limit_each: int = 1200
+) -> str:  # pyrighter: edge
     """Render GEPA's reflective dataset entries into readable feedback text."""
     if not entries:
         return "(no feedback provided)"
@@ -126,7 +128,7 @@ class SkillPreservingProposer:
         return candidate
 
     # -- ProposalFn protocol ----------------------------------------------
-    def __call__(
+    def __call__(  # pyrighter: edge
         self,
         candidate: dict[str, str],
         reflective_dataset: Mapping[str, Sequence[Mapping[str, Any]]],

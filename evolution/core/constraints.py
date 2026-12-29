@@ -25,13 +25,16 @@ class ArtifactType(Enum):
     PROMPT_SECTION = "prompt_section"
 
     @classmethod
-    def parse(cls, value: ArtifactType | str) -> ArtifactType | None:
+    def parse(cls, value: ArtifactType | str) -> ArtifactType | None:  # pyrighter: edge
         if isinstance(value, cls):
             return value
-        for member in cls:
-            if member.value == value:
-                return member
-        return None
+        try:
+            return cls(value)
+        except ValueError:
+            return None
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class ConstraintName(Enum):
@@ -43,6 +46,9 @@ class ConstraintName(Enum):
     SKILL_STRUCTURE = "skill_structure"
     TEST_SUITE = "test_suite"
     CONTENT_SHRINK = "content_shrink"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +100,8 @@ class ConstraintValidator:
                 [sys.executable, "-m", "pytest", "tests/", "-q", "--tb=no"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=300,
                 cwd=str(hermes_repo),
             )
@@ -101,27 +109,27 @@ class ConstraintValidator:
             if result.returncode == 0:
                 return ConstraintResult(
                     passed=True,
-                    constraint_name=ConstraintName.TEST_SUITE.value,
+                    constraint_name=ConstraintName.TEST_SUITE.to_wire(),
                     message="All tests passed",
                     details=result.stdout.strip().split("\n")[-1] if result.stdout else "",
                 )
             last_lines = result.stdout.strip().split("\n")[-5:] if result.stdout else []
             return ConstraintResult(
                 passed=False,
-                constraint_name=ConstraintName.TEST_SUITE.value,
+                constraint_name=ConstraintName.TEST_SUITE.to_wire(),
                 message="Test suite failed",
                 details="\n".join(last_lines),
             )
         except subprocess.TimeoutExpired:
             return ConstraintResult(
                 passed=False,
-                constraint_name=ConstraintName.TEST_SUITE.value,
+                constraint_name=ConstraintName.TEST_SUITE.to_wire(),
                 message="Test suite timed out (300s)",
             )
         except Exception as e:
             return ConstraintResult(
                 passed=False,
-                constraint_name=ConstraintName.TEST_SUITE.value,
+                constraint_name=ConstraintName.TEST_SUITE.to_wire(),
                 message=f"Failed to run tests: {e}",
             )
 
@@ -143,12 +151,12 @@ class ConstraintValidator:
         if size <= limit:
             return ConstraintResult(
                 passed=True,
-                constraint_name=ConstraintName.SIZE_LIMIT.value,
+                constraint_name=ConstraintName.SIZE_LIMIT.to_wire(),
                 message=f"Size OK: {size}/{limit} chars",
             )
         return ConstraintResult(
             passed=False,
-            constraint_name=ConstraintName.SIZE_LIMIT.value,
+            constraint_name=ConstraintName.SIZE_LIMIT.to_wire(),
             message=f"Size exceeded: {size}/{limit} chars ({size - limit} over)",
         )
 
@@ -165,12 +173,12 @@ class ConstraintValidator:
         if growth <= max_growth:
             return ConstraintResult(
                 passed=True,
-                constraint_name=ConstraintName.GROWTH_LIMIT.value,
+                constraint_name=ConstraintName.GROWTH_LIMIT.to_wire(),
                 message=f"Growth OK: {growth:+.1%} (max {max_growth:+.1%})",
             )
         return ConstraintResult(
             passed=False,
-            constraint_name=ConstraintName.GROWTH_LIMIT.value,
+            constraint_name=ConstraintName.GROWTH_LIMIT.to_wire(),
             message=f"Growth exceeded: {growth:+.1%} (max {max_growth:+.1%})",
         )
 
@@ -178,12 +186,12 @@ class ConstraintValidator:
         if text.strip():
             return ConstraintResult(
                 passed=True,
-                constraint_name=ConstraintName.NON_EMPTY.value,
+                constraint_name=ConstraintName.NON_EMPTY.to_wire(),
                 message="Artifact is non-empty",
             )
         return ConstraintResult(
             passed=False,
-            constraint_name=ConstraintName.NON_EMPTY.value,
+            constraint_name=ConstraintName.NON_EMPTY.to_wire(),
             message="Artifact is empty",
         )
 
@@ -196,7 +204,7 @@ class ConstraintValidator:
         if has_frontmatter and has_name and has_description:
             return ConstraintResult(
                 passed=True,
-                constraint_name=ConstraintName.SKILL_STRUCTURE.value,
+                constraint_name=ConstraintName.SKILL_STRUCTURE.to_wire(),
                 message="Skill has valid frontmatter (name + description)",
             )
         missing: list[str] = []
@@ -208,6 +216,6 @@ class ConstraintValidator:
             missing.append("description field")
         return ConstraintResult(
             passed=False,
-            constraint_name=ConstraintName.SKILL_STRUCTURE.value,
+            constraint_name=ConstraintName.SKILL_STRUCTURE.to_wire(),
             message=f"Skill missing: {', '.join(missing)}",
         )
