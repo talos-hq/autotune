@@ -35,6 +35,7 @@ from evolution.core.external_importers import (
     _contains_secret,
     _is_relevant_to_skill,
     _load_skill_text,
+    _LoadedSkill,
     _parse_copilot_events,
     _parse_scoring_json,
     _read_copilot_workspace,
@@ -1051,18 +1052,18 @@ class TestLoadSkillText:
         skill_dir.mkdir()
         (skill_dir / "SKILL.md").write_text("---\nname: my-skill\n---\nDo stuff.")
 
-        name, text = _load_skill_text("my-skill", skills_dir=tmp_path)
-        assert name == "my-skill"
-        assert "Do stuff." in text
+        loaded = _load_skill_text("my-skill", skills_dir=tmp_path)
+        assert loaded.name == "my-skill"
+        assert "Do stuff." in loaded.text
 
     def test_loads_skill_from_subdirectory(self, tmp_path):
         sub = tmp_path / "custom" / "my-skill"
         sub.mkdir(parents=True)
         (sub / "SKILL.md").write_text("Nested skill content.")
 
-        name, text = _load_skill_text("my-skill", skills_dir=tmp_path)
-        assert name == "my-skill"
-        assert "Nested skill content." in text
+        loaded = _load_skill_text("my-skill", skills_dir=tmp_path)
+        assert loaded.name == "my-skill"
+        assert "Nested skill content." in loaded.text
 
     def test_raises_on_missing_skill(self, tmp_path):
         with pytest.raises(FileNotFoundError, match="not found"):
@@ -1326,7 +1327,7 @@ class TestCLI:
         with (
             patch(
                 "evolution.core.external_importers._load_skill_text",
-                return_value=("test-skill", "Test skill."),
+                return_value=_LoadedSkill(name="test-skill", text="Test skill."),
             ),
             patch.object(
                 ClaudeCodeImporter,

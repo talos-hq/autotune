@@ -53,13 +53,16 @@ class ImportSource(Enum):
     HERMES = "hermes"
 
     @classmethod
-    def parse(cls, value: ImportSource | str) -> ImportSource | None:
+    def parse(cls, value: ImportSource | str) -> ImportSource | None:  # pyrighter: edge
         if isinstance(value, cls):
             return value
-        for member in cls:
-            if member.value == value:
-                return member
-        return None
+        try:
+            return cls(value)
+        except ValueError:
+            return None
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class _CliSourceChoice(Enum):
@@ -71,11 +74,14 @@ class _CliSourceChoice(Enum):
     ALL = "all"
 
     @classmethod
-    def parse(cls, value: str) -> _CliSourceChoice:
-        for member in cls:
-            if member.value == value:
-                return member
-        raise ValueError(f"Unknown source choice: {value!r}")
+    def parse(cls, value: str) -> _CliSourceChoice:  # pyrighter: edge
+        try:
+            return cls(value)
+        except ValueError as err:
+            raise ValueError(f"Unknown source choice: {value!r}") from err
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class Difficulty(Enum):
@@ -86,16 +92,19 @@ class Difficulty(Enum):
     HARD = "hard"
 
     @classmethod
-    def parse(cls, value: Difficulty | str | None) -> Difficulty | None:
+    def parse(cls, value: Difficulty | str | None) -> Difficulty | None:  # pyrighter: edge
         if value is None:
             return None
         if isinstance(value, Difficulty):
             return value
         normalized = value.strip().lower()
-        for member in cls:
-            if member.value == normalized:
-                return member
-        return None
+        try:
+            return cls(normalized)
+        except ValueError:
+            return None
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class _CopilotEventType(Enum):
@@ -105,13 +114,13 @@ class _CopilotEventType(Enum):
     ASSISTANT_MESSAGE = "assistant.message"
 
     @classmethod
-    def parse(cls, raw: object) -> _CopilotEventType | None:
+    def parse(cls, raw: object) -> _CopilotEventType | None:  # pyrighter: edge
         if not isinstance(raw, str):
             return None
-        for member in cls:
-            if member.value == raw:
-                return member
-        return None
+        try:
+            return cls(raw)
+        except ValueError:
+            return None
 
 
 class _HermesRole(Enum):
@@ -121,13 +130,13 @@ class _HermesRole(Enum):
     ASSISTANT = "assistant"
 
     @classmethod
-    def parse(cls, raw: object) -> _HermesRole | None:
+    def parse(cls, raw: object) -> _HermesRole | None:  # pyrighter: edge
         if not isinstance(raw, str):
             return None
-        for member in cls:
-            if member.value == raw:
-                return member
-        return None
+        try:
+            return cls(raw)
+        except ValueError:
+            return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +157,7 @@ class ScoringResult:
 
     relevant: bool
     expected_behavior: str = ""
-    difficulty: str = Difficulty.MEDIUM.value
+    difficulty: str = Difficulty.MEDIUM.to_wire()
     category: str = "general"
 
 
@@ -165,9 +174,9 @@ class ValidatedExample:
         return EvalExample(
             task_input=self.task_input,
             expected_behavior=self.expected_behavior,
-            difficulty=self.difficulty.value,
+            difficulty=self.difficulty.to_wire(),
             category=self.category,
-            source=source.value,
+            source=source.to_wire(),
         )
 
 
@@ -241,7 +250,7 @@ SECRET_PATTERNS = re.compile(
 )
 
 
-VALID_DIFFICULTIES = frozenset(level.value for level in Difficulty)
+VALID_DIFFICULTIES = frozenset(level.to_wire() for level in Difficulty)
 
 MIN_DATASET_SIZE = 3  # Minimum examples needed to produce a meaningful split
 
@@ -961,7 +970,13 @@ def build_dataset_from_external(
     return dataset
 
 
-def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tuple[str, str]:
+@dataclass(frozen=True, slots=True)
+class _LoadedSkill:
+    name: str
+    text: str
+
+
+def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> _LoadedSkill:
     """Load skill text from the installed Hermes skills directory.
 
     This is used by the standalone CLI only. When called via evolve_skill.py,
@@ -973,7 +988,7 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
         skills_dir: Override skills directory (default: ~/.hermes/skills).
 
     Returns:
-        Tuple of (skill_name, skill_file_contents).
+        Typed _LoadedSkill with skill name and file contents.
 
     Raises:
         FileNotFoundError: If no SKILL.md found for the given name.
@@ -986,7 +1001,7 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
         for skill_dir in skills_dir.glob(pattern):
             skill_file = skill_dir / "SKILL.md"
             if skill_file.exists():
-                return skill_name, skill_file.read_text()
+                return _LoadedSkill(name=skill_name, text=skill_file.read_text())
 
     raise FileNotFoundError(f"Skill '{skill_name}' not found in {skills_dir}")
 
@@ -997,8 +1012,8 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 @click.command()
 @click.option(
     "--source",
-    type=click.Choice([choice.value for choice in _CliSourceChoice]),
-    default=_CliSourceChoice.ALL.value,
+    type=click.Choice([choice.to_wire() for choice in _CliSourceChoice]),
+    default=_CliSourceChoice.ALL.to_wire(),
     help="Which tool to import from",
 )
 @click.option("--skill", required=True, help="Skill name to generate eval data for")
@@ -1022,10 +1037,12 @@ def main(source, skill, output, model, max_examples, dry_run):
     )
 
     try:
-        skill_name, skill_text = _load_skill_text(skill)
+        loaded = _load_skill_text(skill)
     except FileNotFoundError as e:
         console.print(f"[red]{e}[/red]")
         raise SystemExit(1)
+
+    skill_name, skill_text = loaded.name, loaded.text
 
     console.print(f"  Loaded skill: {skill_name} ({len(skill_text):,} chars)")
 

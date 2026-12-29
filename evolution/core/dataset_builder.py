@@ -31,13 +31,16 @@ class DatasetSplit(Enum):
     HOLDOUT = "holdout"
 
     @classmethod
-    def parse(cls, value: DatasetSplit | str) -> DatasetSplit:
+    def parse(cls, value: DatasetSplit | str) -> DatasetSplit:  # pyrighter: edge
         if isinstance(value, cls):
             return value
-        for member in cls:
-            if member.value == value:
-                return member
-        raise ValueError(f"Unknown dataset split: {value!r}")
+        try:
+            return cls(value)
+        except ValueError as err:
+            raise ValueError(f"Unknown dataset split: {value!r}") from err
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class EvalExampleJson(TypedDict):
@@ -127,7 +130,7 @@ class EvalExample:
         }
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, object]) -> EvalExample:
+    def from_dict(cls, d: Mapping[str, object]) -> EvalExample:  # pyrighter: edge
         return parse_eval_example(d)
 
 
@@ -162,7 +165,7 @@ class EvalDataset:
         """Save dataset splits to JSONL files."""
         path.mkdir(parents=True, exist_ok=True)
         for split in DatasetSplit:
-            with open(path / f"{split.value}.jsonl", "w") as f:
+            with open(path / f"{split.to_wire()}.jsonl", "w") as f:
                 for ex in self.examples_for(split):
                     f.write(json.dumps(ex.to_dict()) + "\n")
 
@@ -171,7 +174,7 @@ class EvalDataset:
         """Load dataset splits from JSONL files."""
         dataset = cls()
         for split in DatasetSplit:
-            split_file = path / f"{split.value}.jsonl"
+            split_file = path / f"{split.to_wire()}.jsonl"
             if split_file.exists():
                 examples: list[EvalExample] = []
                 with open(split_file) as f:
@@ -237,7 +240,7 @@ class SyntheticDatasetBuilder:
         """Generate a full eval dataset with train/val/holdout splits."""
         n = num_cases or self.config.eval_dataset_size
         resolved_type = ArtifactType.parse(artifact_type)
-        type_label = resolved_type.value if resolved_type is not None else str(artifact_type)
+        type_label = resolved_type.to_wire() if resolved_type is not None else str(artifact_type)
 
         # Configure DSPy to use the judge model for generation
         lm = dspy.LM(self.config.judge_model)
@@ -270,7 +273,7 @@ class GoldenDatasetLoader:
     @staticmethod
     def load(path: Path) -> EvalDataset:
         """Load a golden dataset. If no splits exist, auto-split the single file."""
-        if (path / f"{DatasetSplit.TRAIN.value}.jsonl").exists():
+        if (path / f"{DatasetSplit.TRAIN.to_wire()}.jsonl").exists():
             return EvalDataset.load(path)
 
         # Single file — auto-split
