@@ -1,9 +1,10 @@
 """Configuration and hermes-agent repo discovery."""
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+from evolution.core._env import EnvKey, get_env_optional
 
 
 @dataclass
@@ -68,7 +69,7 @@ def get_hermes_agent_path() -> Path:
     2. ~/.hermes/hermes-agent (standard install location)
     3. ../hermes-agent (sibling directory)
     """
-    env_path = os.getenv("HERMES_AGENT_REPO")
+    env_path = get_env_optional(EnvKey.HERMES_AGENT_REPO)
     if env_path:
         p = Path(env_path).expanduser()
         if p.exists():

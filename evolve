@@ -16,20 +16,22 @@
 #
 # Env overrides:
 #   HERMES_AGENT_REPO   use this repo's skills/ verbatim (skips the overlay)
-#   HERMES_ENV_FILE     .env to pull OPENROUTER_API_KEY from
+#   HERMES_HOME         base Hermes directory    (default $HOME/.hermes)
+#   HERMES_ENV_FILE     .env to pull OPENROUTER_API_KEY from (default $HERMES_HOME/.env)
+#   SE_SKILL_SOURCES    colon-separated skill source dirs
+#                       (default $HERMES_HOME/skills:$HOME/.agents/skills)
 #   SE_OPTIMIZER_MODEL  GEPA reflection model   (default openrouter/deepseek/deepseek-chat)
 #   SE_EVAL_MODEL       judge / eval model      (default openrouter/deepseek/deepseek-chat)
 #   SE_OVERLAY          overlay parent dir      (default <repo>/.overlay)
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENV_FILE="${HERMES_ENV_FILE:-/home/niteris/dev/hermes/profiles/hermeszach1/.env}"
+HERMES_HOME="${HERMES_HOME:-${HOME}/.hermes}"
+ENV_FILE="${HERMES_ENV_FILE:-${HERMES_HOME}/.env}"
 
 # Skill source trees, in precedence order (first wins on a name clash).
-SKILL_SOURCES=(
-  "/home/niteris/dev/hermes/skills"   # default-profile / live skills
-  "/home/niteris/.agents/skills"      # global external dir
-)
+SKILL_SOURCES_SPEC="${SE_SKILL_SOURCES:-${HERMES_HOME}/skills:${HOME}/.agents/skills}"
+IFS=':' read -r -a SKILL_SOURCES <<< "$SKILL_SOURCES_SPEC"
 
 if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -f "$ENV_FILE" ]; then
   export OPENROUTER_API_KEY="$(grep -m1 '^OPENROUTER_API_KEY=' "$ENV_FILE" | cut -d= -f2-)"

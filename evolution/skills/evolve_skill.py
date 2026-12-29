@@ -9,12 +9,16 @@ runs the full plumbing end to end:
     python -m evolution.skills.evolve_skill --skill <name> --mock
 """
 
+from __future__ import annotations
+
 import json
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TypedDict
 
 import click
 import dspy
@@ -22,9 +26,19 @@ from rich.console import Console
 from rich.table import Table
 
 from evolution.core.config import EvolutionConfig, resolve_hermes_agent_path
-from evolution.core.constraints import ConstraintValidator
-from evolution.core.dataset_builder import EvalDataset, GoldenDatasetLoader, SyntheticDatasetBuilder
-from evolution.core.external_importers import build_dataset_from_external
+from evolution.core.constraints import (
+    ArtifactType,
+    ConstraintName,
+    ConstraintResult,
+    ConstraintValidator,
+)
+from evolution.core.dataset_builder import (
+    DatasetSplit,
+    EvalDataset,
+    GoldenDatasetLoader,
+    SyntheticDatasetBuilder,
+)
+from evolution.core.external_importers import ImportSource, build_dataset_from_external
 from evolution.core.fitness import skill_fitness_metric
 from evolution.core.mock import MockDatasetBuilder, MockOptimizer, mock_forward_text
 from evolution.skills.preserving_proposer import SkillPreservingProposer
@@ -38,6 +52,144 @@ from evolution.skills.skill_module import (
 console = Console()
 
 
+class EvalSource(Enum):
+    """Supported evaluation dataset sources for skill evolution."""
+
+    SYNTHETIC = "synthetic"
+    GOLDEN = "golden"
+    SESSIONDB = "sessiondb"
+
+    @classmethod
+    def parse(cls, value: EvalSource | str) -> EvalSource | None:
+        if isinstance(value, cls):
+            return value
+        for member in cls:
+            if member.value == value:
+                return member
+        return None
+
+
+class RunMode(Enum):
+    """Execution mode for an evolution run."""
+
+    MOCK = "mock"
+    REAL = "real"
+
+
+class OptimizerKind(Enum):
+    """Optimizer backend actually executed during the run."""
+
+    MOCK = "mock"
+    GEPA = "gepa"
+    MIPROV2 = "miprov2"
+
+
+class ProposerKind(Enum):
+    """Instruction proposer used with GEPA."""
+
+    NA = "n/a"
+    PRESERVING = "preserving"
+    GENERIC = "generic"
+
+
+class ConstraintMetricJson(TypedDict):
+    """Wire JSON schema for a single constraint outcome in ``metrics.json``."""
+
+    name: str
+    passed: bool
+    message: str
+
+
+class EvolutionMetricsJson(TypedDict):
+    """Wire JSON schema for ``metrics.json``."""
+
+    skill_name: str
+    timestamp: str
+    mode: str
+    optimizer: str
+    proposer: str
+    iterations: int
+    optimizer_model: str
+    eval_model: str
+    baseline_score: float
+    evolved_score: float
+    improvement: float
+    changed: bool
+    shrink_ratio: float
+    deployed: bool
+    baseline_size: int
+    evolved_size: int
+    train_examples: int
+    val_examples: int
+    holdout_examples: int
+    elapsed_seconds: float
+    scoring_errors: int
+    constraints_passed: bool
+    constraint_failures: list[str]
+    constraints: list[ConstraintMetricJson]
+
+
+@dataclass(frozen=True, slots=True)
+class EvolutionMetrics:
+    """Typed summary of an evolution run, serialized to ``metrics.json``."""
+
+    skill_name: str
+    timestamp: str
+    mode: RunMode
+    optimizer: OptimizerKind
+    proposer: ProposerKind
+    iterations: int
+    optimizer_model: str
+    eval_model: str
+    baseline_score: float
+    evolved_score: float
+    improvement: float
+    changed: bool
+    shrink_ratio: float
+    deployed: bool
+    baseline_size: int
+    evolved_size: int
+    train_examples: int
+    val_examples: int
+    holdout_examples: int
+    elapsed_seconds: float
+    scoring_errors: int
+    constraints_passed: bool
+    constraint_failures: tuple[str, ...]
+    constraints: tuple[ConstraintResult, ...]
+
+    def to_json(self) -> EvolutionMetricsJson:
+        return {
+            "skill_name": self.skill_name,
+            "timestamp": self.timestamp,
+            "mode": self.mode.value,
+            "optimizer": self.optimizer.value,
+            "proposer": self.proposer.value,
+            "iterations": self.iterations,
+            "optimizer_model": self.optimizer_model,
+            "eval_model": self.eval_model,
+            "baseline_score": self.baseline_score,
+            "evolved_score": self.evolved_score,
+            "improvement": self.improvement,
+            "changed": self.changed,
+            "shrink_ratio": self.shrink_ratio,
+            "deployed": self.deployed,
+            "baseline_size": self.baseline_size,
+            "evolved_size": self.evolved_size,
+            "train_examples": self.train_examples,
+            "val_examples": self.val_examples,
+            "holdout_examples": self.holdout_examples,
+            "elapsed_seconds": self.elapsed_seconds,
+            "scoring_errors": self.scoring_errors,
+            "constraints_passed": self.constraints_passed,
+            "constraint_failures": list(self.constraint_failures),
+            "constraints": [
+                {"name": c.constraint_name, "passed": c.passed, "message": c.message}
+                for c in self.constraints
+            ],
+        }
+
+
 def _gepa_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
     """Adapter matching dspy's GEPAFeedbackMetric call signature.
 
@@ -47,10 +199,37 @@ def _gepa_metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
     return skill_fitness_metric(gold, pred, trace)
 
 
+def _create_gepa_optimizer(
+    *,
+    iterations: int,
+    reflection_lm: dspy.LM,
+    log_dir: str,
+    preserving_proposer: bool,
+):
+    if preserving_proposer:
+        # dspy's default proposer writes a short generic instruction and
+        # destroys long skill documents; this one edits in place.
+        return dspy.GEPA(
+            metric=_gepa_metric,
+            max_full_evals=iterations,
+            reflection_lm=reflection_lm,
+            track_stats=True,
+            log_dir=log_dir,
+            instruction_proposer=SkillPreservingProposer(),
+        )
+    return dspy.GEPA(
+        metric=_gepa_metric,
+        max_full_evals=iterations,
+        reflection_lm=reflection_lm,
+        track_stats=True,
+        log_dir=log_dir,
+    )
+
+
 def evolve(
     skill_name: str,
     iterations: int = 10,
-    eval_source: str = "synthetic",
+    eval_source: EvalSource | str = EvalSource.SYNTHETIC,
     dataset_path: Optional[str] = None,
     optimizer_model: str = "openai/gpt-4.1",
     eval_model: str = "openai/gpt-4.1-mini",
@@ -63,6 +242,8 @@ def evolve(
     preserving_proposer: bool = True,
 ):
     """Main evolution function — orchestrates the full optimization loop."""
+    resolved_source = EvalSource.parse(eval_source)
+    source_label = resolved_source.value if resolved_source is not None else str(eval_source)
 
     config = EvolutionConfig(
         hermes_agent_path=resolve_hermes_agent_path(hermes_repo),
@@ -77,9 +258,10 @@ def evolve(
         config.eval_dataset_size = dataset_size
 
     # ── 1. Find and load the skill ──────────────────────────────────────
-    mode = "MOCK (no API calls)" if mock else "real"
+    run_mode = RunMode.MOCK if mock else RunMode.REAL
+    mode_label = "MOCK (no API calls)" if run_mode is RunMode.MOCK else run_mode.value
     console.print(
-        f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]  [dim]({mode})[/dim]\n"
+        f"\n[bold cyan]🧬 Hermes Agent Self-Evolution[/bold cyan] — Evolving skill: [bold]{skill_name}[/bold]  [dim]({mode_label})[/dim]\n"
     )
 
     hermes_path = config.hermes_agent_path
@@ -94,39 +276,41 @@ def evolve(
 
     skill = load_skill(skill_path)
     console.print(f"  Loaded: {skill_path.relative_to(hermes_path)}")
-    console.print(f"  Name: {skill['name']}")
-    console.print(f"  Size: {len(skill['raw']):,} chars")
-    console.print(f"  Description: {skill['description'][:80]}...")
+    console.print(f"  Name: {skill.name}")
+    console.print(f"  Size: {len(skill.raw):,} chars")
+    console.print(f"  Description: {skill.description[:80]}...")
 
     if dry_run:
         console.print("\n[bold green]DRY RUN — setup validated successfully.[/bold green]")
-        console.print(f"  Would generate eval dataset (source: {eval_source})")
+        console.print(f"  Would generate eval dataset (source: {source_label})")
         console.print(f"  Would run GEPA optimization ({iterations} iterations)")
         console.print("  Would validate constraints and write output")
         return
 
     # Full skill text (frontmatter + body) — the artifacts we actually gate.
-    baseline_full = reassemble_skill(skill["frontmatter"], skill["body"])
+    baseline_full = reassemble_skill(skill.frontmatter, skill.body)
 
     # ── 2. Build or load evaluation dataset ─────────────────────────────
     console.print(
-        f"\n[bold]Building evaluation dataset[/bold] (source: {'mock' if mock else eval_source})"
+        f"\n[bold]Building evaluation dataset[/bold] (source: {'mock' if mock else source_label})"
     )
 
     if mock:
         dataset = MockDatasetBuilder(config).generate(
-            artifact_text=skill["raw"], artifact_type="skill", num_cases=dataset_size
+            artifact_text=skill.raw,
+            artifact_type=ArtifactType.SKILL,
+            num_cases=dataset_size,
         )
         console.print(f"  [mock] Generated {len(dataset.all_examples)} mock examples (no LLM)")
-    elif eval_source == "golden" and dataset_path:
+    elif resolved_source is EvalSource.GOLDEN and dataset_path:
         dataset = GoldenDatasetLoader.load(Path(dataset_path))
         console.print(f"  Loaded golden dataset: {len(dataset.all_examples)} examples")
-    elif eval_source == "sessiondb":
+    elif resolved_source is EvalSource.SESSIONDB:
         save_path = Path(dataset_path) if dataset_path else Path("datasets") / "skills" / skill_name
         dataset = build_dataset_from_external(
             skill_name=skill_name,
-            skill_text=skill["raw"],
-            sources=["claude-code", "copilot", "hermes"],
+            skill_text=skill.raw,
+            sources=[ImportSource.CLAUDE_CODE, ImportSource.COPILOT, ImportSource.HERMES],
             output_path=save_path,
             model=eval_model,
         )
@@ -134,11 +318,11 @@ def evolve(
             console.print("[red]✗ No relevant examples found from session history[/red]")
             sys.exit(1)
         console.print(f"  Mined {len(dataset.all_examples)} examples from session history")
-    elif eval_source == "synthetic":
+    elif resolved_source is EvalSource.SYNTHETIC:
         builder = SyntheticDatasetBuilder(config)
         dataset = builder.generate(
-            artifact_text=skill["raw"],
-            artifact_type="skill",
+            artifact_text=skill.raw,
+            artifact_type=ArtifactType.SKILL,
         )
         save_path = Path("datasets") / "skills" / skill_name
         dataset.save(save_path)
@@ -158,8 +342,8 @@ def evolve(
     # ── 3. Validate constraints on baseline ─────────────────────────────
     console.print("\n[bold]Validating baseline constraints[/bold]")
     validator = ConstraintValidator(config)
-    baseline_constraints = validator.validate_all(baseline_full, "skill")
-    baseline_pass = {c.constraint_name: c.passed for c in baseline_constraints}
+    baseline_constraints = validator.validate_all(baseline_full, ArtifactType.SKILL)
+    baseline_pass: dict[str, bool] = {c.constraint_name: c.passed for c in baseline_constraints}
     for c in baseline_constraints:
         icon = "✓" if c.passed else "✗"
         color = "green" if c.passed else "red"
@@ -167,13 +351,13 @@ def evolve(
 
     # ── 4. Set up DSPy + optimizer ──────────────────────────────────────
     console.print("\n[bold]Configuring optimizer[/bold]")
-    baseline_module = SkillModule(skill["body"])
-    trainset = dataset.to_dspy_examples("train")
-    valset = dataset.to_dspy_examples("val")
+    baseline_module = SkillModule(skill.body)
+    trainset = dataset.to_dspy_examples(DatasetSplit.TRAIN)
+    valset = dataset.to_dspy_examples(DatasetSplit.VAL)
 
     start_time = time.time()
-    optimizer_name = "mock"
-    proposer_name = "n/a"
+    optimizer_kind = OptimizerKind.MOCK
+    proposer_kind = ProposerKind.NA
     lm = None
 
     if mock:
@@ -187,8 +371,8 @@ def evolve(
         console.print(f"  Optimizer: GEPA (max_full_evals={iterations})")
         console.print(f"  Optimizer model: {optimizer_model}")
         console.print(f"  Eval model: {eval_model}")
-        proposer_name = "preserving" if preserving_proposer else "generic"
-        console.print(f"  Instruction proposer: {proposer_name}")
+        proposer_kind = ProposerKind.PRESERVING if preserving_proposer else ProposerKind.GENERIC
+        console.print(f"  Instruction proposer: {proposer_kind.value}")
 
         # ── 5. Run optimization ─────────────────────────────────────────
         console.print(
@@ -198,27 +382,22 @@ def evolve(
         # which would silently replay an earlier run's candidate instead of
         # optimizing (observed: 0 rollouts, stale evolved text).
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        gepa_kwargs: dict = dict(
-            metric=_gepa_metric,
-            max_full_evals=iterations,
-            reflection_lm=reflection_lm,
-            track_stats=True,
-            log_dir=str(Path("logs") / "gepa" / f"{skill_name}-{run_id}"),
-        )
-        if preserving_proposer:
-            # dspy's default proposer writes a short generic instruction and
-            # destroys long skill documents; this one edits in place.
-            gepa_kwargs["instruction_proposer"] = SkillPreservingProposer()
+        log_dir = str(Path("logs") / "gepa" / f"{skill_name}-{run_id}")
         try:
-            optimizer = dspy.GEPA(**gepa_kwargs)
-            optimizer_name = "gepa"
+            optimizer = _create_gepa_optimizer(
+                iterations=iterations,
+                reflection_lm=reflection_lm,
+                log_dir=log_dir,
+                preserving_proposer=preserving_proposer,
+            )
+            optimizer_kind = OptimizerKind.GEPA
             optimized_module = optimizer.compile(baseline_module, trainset=trainset, valset=valset)
         except Exception as e:
             console.print(
                 f"[yellow]GEPA unavailable ({type(e).__name__}: {e}) — falling back to MIPROv2[/yellow]"
             )
             optimizer = dspy.MIPROv2(metric=_gepa_metric, auto="light")
-            optimizer_name = "miprov2"
+            optimizer_kind = OptimizerKind.MIPROV2
             optimized_module = optimizer.compile(baseline_module, trainset=trainset)
 
     elapsed = time.time() - start_time
@@ -226,8 +405,8 @@ def evolve(
 
     # ── 6. Extract evolved skill text ───────────────────────────────────
     evolved_body = str(optimized_module.skill_text)
-    evolved_full = reassemble_skill(skill["frontmatter"], evolved_body)
-    changed = evolved_body.strip() != skill["body"].strip()
+    evolved_full = reassemble_skill(skill.frontmatter, evolved_body)
+    changed = evolved_body.strip() != skill.body.strip()
     if not changed:
         console.print(
             "[yellow]⚠ Optimizer produced no change to the skill text (baseline == evolved)[/yellow]"
@@ -238,8 +417,10 @@ def evolve(
     # version (e.g. a skill that was already over the size limit, or a body
     # checked without frontmatter). Otherwise the gate is a hard regression gate.
     console.print("\n[bold]Validating evolved skill[/bold]")
-    evolved_constraints = validator.validate_all(evolved_full, "skill", baseline_text=baseline_full)
-    hard_failures = []
+    evolved_constraints = validator.validate_all(
+        evolved_full, ArtifactType.SKILL, baseline_text=baseline_full
+    )
+    hard_failures: list[str] = []
     for c in evolved_constraints:
         enforced = baseline_pass.get(c.constraint_name, True)  # only gate what baseline passed
         ok = c.passed or not enforced
@@ -254,23 +435,23 @@ def evolve(
     # A skill that loses most of its content is a regression even if the judge
     # score moves, so treat heavy shrinkage as a hard failure.
     shrink_floor = 0.70
-    shrink_ratio = len(evolved_body) / max(1, len(skill["body"]))
+    shrink_ratio = len(evolved_body) / max(1, len(skill.body))
     destructive = shrink_ratio < shrink_floor
     if destructive:
         console.print(
             f"  [red]✗ content_shrink[/red]: {shrink_ratio:.0%} of baseline "
-            f"({len(evolved_body):,}/{len(skill['body']):,} chars) — below {shrink_floor:.0%} floor"
+            f"({len(evolved_body):,}/{len(skill.body):,} chars) — below {shrink_floor:.0%} floor"
         )
-        hard_failures.append("content_shrink")
+        hard_failures.append(ConstraintName.CONTENT_SHRINK.value)
 
     all_pass = not hard_failures
 
     # ── 8. Evaluate on holdout set ──────────────────────────────────────
     console.print(f"\n[bold]Evaluating on holdout set ({len(dataset.holdout)} examples)[/bold]")
-    holdout_examples = dataset.to_dspy_examples("holdout")
+    holdout_examples = dataset.to_dspy_examples(DatasetSplit.HOLDOUT)
 
-    baseline_scores = []
-    evolved_scores = []
+    baseline_scores: list[float] = []
+    evolved_scores: list[float] = []
     scoring_errors = 0
     for ex in holdout_examples:
         try:
@@ -309,11 +490,11 @@ def evolve(
     )
     table.add_row(
         "Skill Size",
-        f"{len(skill['body']):,} chars",
+        f"{len(skill.body):,} chars",
         f"{len(evolved_body):,} chars",
-        f"{len(evolved_body) - len(skill['body']):+,} chars",
+        f"{len(evolved_body) - len(skill.body):+,} chars",
     )
-    table.add_row("Optimizer", optimizer_name, "", "")
+    table.add_row("Optimizer", optimizer_kind.value, "", "")
     table.add_row("Time", "", f"{elapsed:.1f}s", "")
     console.print()
     console.print(table)
@@ -323,40 +504,37 @@ def evolve(
     output_dir = Path("output") / skill_name / timestamp
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "evolved_skill.md").write_text(evolved_full)
-    (output_dir / "baseline_skill.md").write_text(skill["raw"])
+    (output_dir / "baseline_skill.md").write_text(skill.raw)
 
-    metrics = {
-        "skill_name": skill_name,
-        "timestamp": timestamp,
-        "mode": "mock" if mock else "real",
-        "optimizer": optimizer_name,
-        "proposer": proposer_name,
-        "iterations": iterations,
-        "optimizer_model": optimizer_model,
-        "eval_model": eval_model,
-        "baseline_score": avg_baseline,
-        "evolved_score": avg_evolved,
-        "improvement": improvement,
-        "changed": changed,
-        "shrink_ratio": round(shrink_ratio, 3),
+    metrics = EvolutionMetrics(
+        skill_name=skill_name,
+        timestamp=timestamp,
+        mode=run_mode,
+        optimizer=optimizer_kind,
+        proposer=proposer_kind,
+        iterations=iterations,
+        optimizer_model=optimizer_model,
+        eval_model=eval_model,
+        baseline_score=avg_baseline,
+        evolved_score=avg_evolved,
+        improvement=improvement,
+        changed=changed,
+        shrink_ratio=round(shrink_ratio, 3),
         # "deployed" is only a RECOMMENDATION: constraints pass, content changed
         # non-destructively, and the holdout score actually improved.
-        "deployed": bool(all_pass and changed and improvement > 0),
-        "baseline_size": len(skill["body"]),
-        "evolved_size": len(evolved_body),
-        "train_examples": len(dataset.train),
-        "val_examples": len(dataset.val),
-        "holdout_examples": len(dataset.holdout),
-        "elapsed_seconds": elapsed,
-        "scoring_errors": scoring_errors,
-        "constraints_passed": all_pass,
-        "constraint_failures": hard_failures,
-        "constraints": [
-            {"name": c.constraint_name, "passed": c.passed, "message": c.message}
-            for c in evolved_constraints
-        ],
-    }
-    (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
+        deployed=bool(all_pass and changed and improvement > 0),
+        baseline_size=len(skill.body),
+        evolved_size=len(evolved_body),
+        train_examples=len(dataset.train),
+        val_examples=len(dataset.val),
+        holdout_examples=len(dataset.holdout),
+        elapsed_seconds=elapsed,
+        scoring_errors=scoring_errors,
+        constraints_passed=all_pass,
+        constraint_failures=tuple(hard_failures),
+        constraints=tuple(evolved_constraints),
+    )
+    (output_dir / "metrics.json").write_text(json.dumps(metrics.to_json(), indent=2))
     console.print(f"\n  Output saved to {output_dir}/")
 
     if not all_pass:
@@ -382,8 +560,8 @@ def evolve(
 @click.option("--iterations", default=10, help="GEPA max_full_evals (optimization budget)")
 @click.option(
     "--eval-source",
-    default="synthetic",
-    type=click.Choice(["synthetic", "golden", "sessiondb"]),
+    default=EvalSource.SYNTHETIC.value,
+    type=click.Choice([src.value for src in EvalSource]),
     help="Source for evaluation dataset",
 )
 @click.option("--dataset-path", default=None, help="Path to existing eval dataset (JSONL)")
@@ -437,4 +615,4 @@ def main(
 
 
 if __name__ == "__main__":
-    main()
+    main()  # pyright: ignore[reportCallIssue]

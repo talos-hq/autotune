@@ -22,11 +22,16 @@ Usage from evolve_skill.py:
     python -m evolution.skills.evolve_skill --skill my-skill --eval-source sessiondb
 """
 
+from __future__ import annotations
+
 import json
 import random
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Protocol
 
 import click
 import dspy
@@ -36,6 +41,172 @@ from rich.progress import Progress
 from evolution.core.dataset_builder import EvalDataset, EvalExample
 
 console = Console()
+
+# ── Typed Domain Enums & Records ──────────────────────────────────────────
+
+
+class ImportSource(Enum):
+    """Supported external session history sources."""
+
+    CLAUDE_CODE = "claude-code"
+    COPILOT = "copilot"
+    HERMES = "hermes"
+
+    @classmethod
+    def parse(cls, value: ImportSource | str) -> ImportSource | None:
+        if isinstance(value, cls):
+            return value
+        for member in cls:
+            if member.value == value:
+                return member
+        return None
+
+
+class _CliSourceChoice(Enum):
+    """CLI ``--source`` flag options."""
+
+    CLAUDE_CODE = "claude-code"
+    COPILOT = "copilot"
+    HERMES = "hermes"
+    ALL = "all"
+
+    @classmethod
+    def parse(cls, value: str) -> _CliSourceChoice:
+        for member in cls:
+            if member.value == value:
+                return member
+        raise ValueError(f"Unknown source choice: {value!r}")
+
+
+class Difficulty(Enum):
+    """Normalized difficulty levels for mined evaluation examples."""
+
+    EASY = "easy"
+    MEDIUM = "medium"
+    HARD = "hard"
+
+    @classmethod
+    def parse(cls, value: Difficulty | str | None) -> Difficulty | None:
+        if value is None:
+            return None
+        if isinstance(value, Difficulty):
+            return value
+        normalized = value.strip().lower()
+        for member in cls:
+            if member.value == normalized:
+                return member
+        return None
+
+
+class _CopilotEventType(Enum):
+    """Event kinds recognized in GitHub Copilot ``events.jsonl`` streams."""
+
+    USER_MESSAGE = "user.message"
+    ASSISTANT_MESSAGE = "assistant.message"
+
+    @classmethod
+    def parse(cls, raw: object) -> _CopilotEventType | None:
+        if not isinstance(raw, str):
+            return None
+        for member in cls:
+            if member.value == raw:
+                return member
+        return None
+
+
+class _HermesRole(Enum):
+    """Message roles recognized in Hermes session JSON transcripts."""
+
+    USER = "user"
+    ASSISTANT = "assistant"
+
+    @classmethod
+    def parse(cls, raw: object) -> _HermesRole | None:
+        if not isinstance(raw, str):
+            return None
+        for member in cls:
+            if member.value == raw:
+                return member
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class ImportedMessage:
+    """Normalized message extracted from an external AI session source."""
+
+    source: ImportSource
+    task_input: str
+    assistant_response: str = ""
+    project: str = ""
+    session_id: str = ""
+    timestamp: int | float = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ScoringResult:
+    """Typed output of the LLM relevance scorer."""
+
+    relevant: bool
+    expected_behavior: str = ""
+    difficulty: str = Difficulty.MEDIUM.value
+    category: str = "general"
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedExample:
+    """Validated and normalized fields ready to become an EvalExample."""
+
+    task_input: str
+    expected_behavior: str
+    difficulty: Difficulty
+    category: str
+
+    def to_eval_example(self, source: ImportSource) -> EvalExample:
+        return EvalExample(
+            task_input=self.task_input,
+            expected_behavior=self.expected_behavior,
+            difficulty=self.difficulty.value,
+            category=self.category,
+            source=source.value,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaudeHistoryEntry:
+    display: str
+    project: str
+    session_id: str
+    timestamp: int | float
+
+
+@dataclass(frozen=True, slots=True)
+class _CopilotEvent:
+    event_type: _CopilotEventType | None
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class _HermesChatMessage:
+    role: _HermesRole | None
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class _HermesSession:
+    session_id: str
+    messages: tuple[_HermesChatMessage, ...]
+
+
+class _MessageImporter(Protocol):
+    @staticmethod
+    def extract_messages(limit: int = 0) -> list[ImportedMessage]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _ImporterSpec:
+    label: str
+    importer: type[_MessageImporter]
+
 
 # ── Secret Detection ──────────────────────────────────────────────────────
 
@@ -70,7 +241,7 @@ SECRET_PATTERNS = re.compile(
 )
 
 
-VALID_DIFFICULTIES = {"easy", "medium", "hard"}
+VALID_DIFFICULTIES = frozenset(level.value for level in Difficulty)
 
 MIN_DATASET_SIZE = 3  # Minimum examples needed to produce a meaningful split
 
@@ -83,13 +254,13 @@ def _contains_secret(text: str) -> bool:
 def _validate_eval_example(
     task_input: Optional[str],
     expected_behavior: Optional[str],
-    difficulty: Optional[str],
+    difficulty: Optional[Difficulty | str],
     category: Optional[str],
-) -> Optional[dict]:
+) -> Optional[ValidatedExample]:
     """Validate and normalize fields before creating an EvalExample.
 
     Returns:
-        Dict of validated fields, or None if the example should be skipped.
+        ValidatedExample, or None if the example should be skipped.
     """
     # task_input and expected_behavior must be non-empty
     if not task_input or not task_input.strip():
@@ -97,25 +268,22 @@ def _validate_eval_example(
     if not expected_behavior or not expected_behavior.strip():
         return None
 
-    # Normalize difficulty to a known value
-    difficulty = difficulty.strip().lower() if difficulty else "medium"
-    if difficulty not in VALID_DIFFICULTIES:
-        difficulty = "medium"
+    resolved_difficulty = Difficulty.parse(difficulty) or Difficulty.MEDIUM
 
     # Category must be non-empty
-    category = category.strip() if category else "general"
-    if not category:
-        category = "general"
+    normalized_category = category.strip() if category else "general"
+    if not normalized_category:
+        normalized_category = "general"
 
     # Cap task_input length to prevent bloated datasets
-    task_input = task_input[:2000]
+    capped_input = task_input[:2000]
 
-    return {
-        "task_input": task_input,
-        "expected_behavior": expected_behavior.strip(),
-        "difficulty": difficulty,
-        "category": category,
-    }
+    return ValidatedExample(
+        task_input=capped_input,
+        expected_behavior=expected_behavior.strip(),
+        difficulty=resolved_difficulty,
+        category=normalized_category,
+    )
 
 
 def _is_relevant_to_skill(text: str, skill_name: str, skill_text: str) -> bool:
@@ -139,7 +307,7 @@ def _is_relevant_to_skill(text: str, skill_name: str, skill_text: str) -> bool:
             return True
 
     # Extract meaningful keywords from skill text (first 500 chars)
-    skill_keywords = set()
+    skill_keywords: set[str] = set()
     for word in skill_text[:500].lower().split():
         word = re.sub(r"[^a-z]", "", word)
         if len(word) > 4:
@@ -149,6 +317,79 @@ def _is_relevant_to_skill(text: str, skill_name: str, skill_text: str) -> bool:
     message_words = set(re.sub(r"[^a-z\s]", "", text_lower).split())
     overlap = message_words & skill_keywords
     return len(overlap) >= 2
+
+
+# ── Edge Parsers ──────────────────────────────────────────────────────────
+
+
+def parse_claude_history_line(line: str) -> _ClaudeHistoryEntry | None:
+    """Parse one JSONL line from Claude Code ``history.jsonl`` at the I/O edge."""
+    try:
+        loaded: object = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    display = loaded.get("display", "")
+    project = loaded.get("project", "")
+    session_id = loaded.get("sessionId", "")
+    raw_ts = loaded.get("timestamp", 0)
+    timestamp: int | float = (
+        raw_ts if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool) else 0
+    )
+    return _ClaudeHistoryEntry(
+        display=display if isinstance(display, str) else "",
+        project=project if isinstance(project, str) else "",
+        session_id=session_id if isinstance(session_id, str) else "",
+        timestamp=timestamp,
+    )
+
+
+def parse_copilot_event_line(line: str) -> _CopilotEvent | None:
+    """Parse one JSONL line from Copilot ``events.jsonl`` at the I/O edge."""
+    try:
+        loaded: object = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    event_type = _CopilotEventType.parse(loaded.get("type"))
+    raw_data = loaded.get("data")
+    content = ""
+    if isinstance(raw_data, dict):
+        raw_content = raw_data.get("content", "")
+        if isinstance(raw_content, str):
+            content = raw_content
+    return _CopilotEvent(event_type=event_type, content=content)
+
+
+def parse_hermes_session_file(session_file: Path) -> _HermesSession | None:
+    """Parse one Hermes session JSON transcript at the filesystem edge."""
+    try:
+        loaded: object = json.loads(session_file.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    raw_messages = loaded.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        return None
+    raw_session_id = loaded.get("session_id")
+    session_id = (
+        raw_session_id if isinstance(raw_session_id, str) and raw_session_id else session_file.stem
+    )
+    parsed_messages: list[_HermesChatMessage] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        raw_content = item.get("content")
+        parsed_messages.append(
+            _HermesChatMessage(
+                role=_HermesRole.parse(item.get("role")),
+                content=raw_content if isinstance(raw_content, str) else "",
+            )
+        )
+    return _HermesSession(session_id=session_id, messages=tuple(parsed_messages))
 
 
 # ── Importers ─────────────────────────────────────────────────────────────
@@ -165,42 +406,41 @@ class ClaudeCodeImporter:
     HISTORY_PATH = Path.home() / ".claude" / "history.jsonl"
 
     @staticmethod
-    def extract_messages(limit: int = 0) -> list[dict]:
+    def extract_messages(limit: int = 0) -> list[ImportedMessage]:
         """Read user messages from Claude Code history.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
 
         Returns:
-            List of dicts with keys: source, task_input, project, session_id, timestamp.
+            List of typed ImportedMessage records.
         """
         if not ClaudeCodeImporter.HISTORY_PATH.exists():
             return []
 
-        messages = []
+        messages: list[ImportedMessage] = []
         with open(ClaudeCodeImporter.HISTORY_PATH) as f:
             for line in f:
                 if not line.strip():
                     continue
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
+                entry = parse_claude_history_line(line)
+                if entry is None:
                     continue
 
-                text = entry.get("display", "")
+                text = entry.display
                 if not text or len(text) < 10:
                     continue
                 if _contains_secret(text):
                     continue
 
                 messages.append(
-                    {
-                        "source": "claude-code",
-                        "task_input": text,
-                        "project": entry.get("project", ""),
-                        "session_id": entry.get("sessionId", ""),
-                        "timestamp": entry.get("timestamp", 0),
-                    }
+                    ImportedMessage(
+                        source=ImportSource.CLAUDE_CODE,
+                        task_input=text,
+                        project=entry.project,
+                        session_id=entry.session_id,
+                        timestamp=entry.timestamp,
+                    )
                 )
 
                 if limit and len(messages) >= limit:
@@ -224,20 +464,19 @@ class CopilotImporter:
     SESSION_DIR = Path.home() / ".copilot" / "session-state"
 
     @staticmethod
-    def extract_messages(limit: int = 0) -> list[dict]:
+    def extract_messages(limit: int = 0) -> list[ImportedMessage]:
         """Read user/assistant message pairs from Copilot sessions.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
 
         Returns:
-            List of dicts with keys: source, task_input, assistant_response,
-            project, session_id.
+            List of typed ImportedMessage records.
         """
         if not CopilotImporter.SESSION_DIR.exists():
             return []
 
-        messages = []
+        messages: list[ImportedMessage] = []
         event_files = list(CopilotImporter.SESSION_DIR.glob("*/events.jsonl"))
 
         with Progress() as progress:
@@ -276,46 +515,42 @@ def _parse_copilot_events(
     events_path: Path,
     session_id: str,
     project: str,
-) -> list[dict]:
+) -> list[ImportedMessage]:
     """Parse a single Copilot events.jsonl into user/assistant pairs."""
-    pairs = []
-    current_user_msg = None
-    current_assistant_msg = None
+    pairs: list[ImportedMessage] = []
+    current_user_msg: Optional[str] = None
+    current_assistant_msg: Optional[str] = None
 
     try:
         with open(events_path) as f:
             for line in f:
                 if not line.strip():
                     continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
+                event = parse_copilot_event_line(line)
+                if event is None:
                     continue
 
-                event_type = event.get("type", "")
-                data = event.get("data", {})
-
-                if event_type == "user.message":
+                if event.event_type is _CopilotEventType.USER_MESSAGE:
                     # Save previous pair before starting new one
                     if current_user_msg and current_assistant_msg:
                         if not _contains_secret(current_user_msg) and not _contains_secret(
                             current_assistant_msg
                         ):
                             pairs.append(
-                                {
-                                    "source": "copilot",
-                                    "task_input": current_user_msg,
-                                    "assistant_response": current_assistant_msg,
-                                    "project": project,
-                                    "session_id": session_id,
-                                }
+                                ImportedMessage(
+                                    source=ImportSource.COPILOT,
+                                    task_input=current_user_msg,
+                                    assistant_response=current_assistant_msg,
+                                    project=project,
+                                    session_id=session_id,
+                                )
                             )
 
-                    current_user_msg = data.get("content", "")
+                    current_user_msg = event.content
                     current_assistant_msg = None
 
-                elif event_type == "assistant.message":
-                    content = data.get("content", "")
+                elif event.event_type is _CopilotEventType.ASSISTANT_MESSAGE:
+                    content = event.content
                     if content and current_user_msg:
                         if current_assistant_msg:
                             current_assistant_msg += "\n" + content
@@ -328,13 +563,13 @@ def _parse_copilot_events(
                 current_assistant_msg
             ):
                 pairs.append(
-                    {
-                        "source": "copilot",
-                        "task_input": current_user_msg,
-                        "assistant_response": current_assistant_msg,
-                        "project": project,
-                        "session_id": session_id,
-                    }
+                    ImportedMessage(
+                        source=ImportSource.COPILOT,
+                        task_input=current_user_msg,
+                        assistant_response=current_assistant_msg,
+                        project=project,
+                        session_id=session_id,
+                    )
                 )
 
     except Exception as e:
@@ -358,20 +593,19 @@ class HermesSessionImporter:
     SESSION_DIR = Path.home() / ".hermes" / "sessions"
 
     @staticmethod
-    def extract_messages(limit: int = 0) -> list[dict]:
+    def extract_messages(limit: int = 0) -> list[ImportedMessage]:
         """Read user/assistant pairs from Hermes session files.
 
         Args:
             limit: Maximum messages to return (0 = no limit).
 
         Returns:
-            List of dicts with keys: source, task_input, assistant_response,
-            session_id.
+            List of typed ImportedMessage records.
         """
         if not HermesSessionImporter.SESSION_DIR.exists():
             return []
 
-        messages = []
+        messages: list[ImportedMessage] = []
         session_files = sorted(
             HermesSessionImporter.SESSION_DIR.glob("*.json"),
             key=lambda p: p.stat().st_mtime,
@@ -379,23 +613,17 @@ class HermesSessionImporter:
         )
 
         for session_file in session_files:
-            try:
-                data = json.loads(session_file.read_text())
-            except (json.JSONDecodeError, OSError):
+            session = parse_hermes_session_file(session_file)
+            if session is None:
                 continue
 
-            msg_list = data.get("messages", [])
-            if not msg_list:
-                continue
-
-            session_id = data.get("session_id", session_file.stem)
-
+            msg_list = session.messages
             # Walk messages: pair each user message with the next assistant
             # response (skipping tool messages in between).
             for i, msg in enumerate(msg_list):
-                if msg.get("role") != "user":
+                if msg.role is not _HermesRole.USER:
                     continue
-                user_text = msg.get("content", "")
+                user_text = msg.content
                 if not user_text or len(user_text) < 10:
                     continue
                 if _contains_secret(user_text):
@@ -404,24 +632,24 @@ class HermesSessionImporter:
                 # Find the next assistant response
                 assistant_text = ""
                 for j in range(i + 1, len(msg_list)):
-                    if msg_list[j].get("role") == "assistant":
-                        content = msg_list[j].get("content", "")
-                        if content:
-                            assistant_text = content
+                    next_msg = msg_list[j]
+                    if next_msg.role is _HermesRole.ASSISTANT:
+                        if next_msg.content:
+                            assistant_text = next_msg.content
                             break
-                    elif msg_list[j].get("role") == "user":
+                    elif next_msg.role is _HermesRole.USER:
                         break  # next user turn, no assistant response found
 
                 if assistant_text and _contains_secret(assistant_text):
                     continue
 
                 messages.append(
-                    {
-                        "source": "hermes",
-                        "task_input": user_text,
-                        "assistant_response": assistant_text,
-                        "session_id": session_id,
-                    }
+                    ImportedMessage(
+                        source=ImportSource.HERMES,
+                        task_input=user_text,
+                        assistant_response=assistant_text,
+                        session_id=session.session_id,
+                    )
                 )
 
                 if limit and len(messages) >= limit:
@@ -467,7 +695,7 @@ class RelevanceFilter:
 
     def filter_and_score(
         self,
-        messages: list[dict],
+        messages: Sequence[ImportedMessage],
         skill_name: str,
         skill_text: str,
         max_examples: int = 50,
@@ -475,7 +703,7 @@ class RelevanceFilter:
         """Filter messages by relevance and generate eval examples.
 
         Args:
-            messages: Raw messages from importers.
+            messages: Typed messages from importers.
             skill_name: Name of the target skill.
             skill_text: Full text of the SKILL.md file.
             max_examples: Maximum eval examples to produce.
@@ -485,18 +713,18 @@ class RelevanceFilter:
         """
         skill_desc = skill_text[:800]
 
-        # Stage 0: drop messages missing required fields
-        messages = [m for m in messages if m.get("task_input") and m.get("source")]
+        # Stage 0: drop messages missing required text
+        valid_messages = [m for m in messages if m.task_input]
 
         # Stage 1: cheap heuristic pre-filter
         candidates = [
-            m for m in messages if _is_relevant_to_skill(m["task_input"], skill_name, skill_text)
+            m for m in valid_messages if _is_relevant_to_skill(m.task_input, skill_name, skill_text)
         ]
 
         # If heuristics found too few, sample remaining messages
         if len(candidates) < max_examples:
             candidate_ids = {id(m) for m in candidates}
-            remaining = [m for m in messages if id(m) not in candidate_ids]
+            remaining = [m for m in valid_messages if id(m) not in candidate_ids]
             random.shuffle(remaining)
             candidates.extend(remaining[: max_examples * 2])
 
@@ -504,11 +732,11 @@ class RelevanceFilter:
         candidates = candidates[: max_examples * 3]
 
         console.print(
-            f"  Pre-filtered to {len(candidates)} candidates (from {len(messages)} total)"
+            f"  Pre-filtered to {len(candidates)} candidates (from {len(valid_messages)} total)"
         )
 
         # Stage 2: LLM relevance scoring
-        examples = []
+        examples: list[EvalExample] = []
         errors = 0
         lm = dspy.LM(self.model)
 
@@ -521,8 +749,8 @@ class RelevanceFilter:
                         result = self.scorer(
                             skill_name=skill_name,
                             skill_description=skill_desc,
-                            user_message=msg["task_input"][:1000],
-                            assistant_response=msg.get("assistant_response", "")[:1000],
+                            user_message=msg.task_input[:1000],
+                            assistant_response=msg.assistant_response[:1000],
                         )
 
                     scoring = _parse_scoring_json(result.scoring)
@@ -531,20 +759,15 @@ class RelevanceFilter:
                         progress.update(task, advance=1)
                         continue
 
-                    if scoring.get("relevant", False):
+                    if scoring.relevant:
                         validated = _validate_eval_example(
-                            task_input=msg["task_input"],
-                            expected_behavior=scoring.get("expected_behavior", ""),
-                            difficulty=scoring.get("difficulty", "medium"),
-                            category=scoring.get("category", "general"),
+                            task_input=msg.task_input,
+                            expected_behavior=scoring.expected_behavior,
+                            difficulty=scoring.difficulty,
+                            category=scoring.category,
                         )
-                        if validated:
-                            examples.append(
-                                EvalExample(
-                                    source=msg["source"],
-                                    **validated,
-                                )
-                            )
+                        if validated is not None:
+                            examples.append(validated.to_eval_example(msg.source))
 
                 except Exception:
                     errors += 1
@@ -565,24 +788,38 @@ class RelevanceFilter:
         return examples
 
 
-def _parse_scoring_json(text: str) -> Optional[dict]:
-    """Extract a JSON object from LLM scoring output.
+def _parse_scoring_object(raw: object) -> Optional[ScoringResult]:
+    if not isinstance(raw, dict):
+        return None
+    relevant = bool(raw.get("relevant", False))
+    expected_behavior = raw.get("expected_behavior", "")
+    difficulty = raw.get("difficulty", Difficulty.MEDIUM.value)
+    category = raw.get("category", "general")
+    return ScoringResult(
+        relevant=relevant,
+        expected_behavior=expected_behavior if isinstance(expected_behavior, str) else "",
+        difficulty=difficulty if isinstance(difficulty, str) else Difficulty.MEDIUM.value,
+        category=category if isinstance(category, str) else "general",
+    )
+
+
+def _parse_scoring_json(text: str) -> Optional[ScoringResult]:
+    """Extract a typed ScoringResult from LLM scoring output.
 
     Strategy:
       1. Try direct json.loads (handles clean LLM output)
-      2. Fall back to regex extraction (handles text-wrapped or fenced JSON)
+      2. Fall back to balanced-brace extraction (handles text-wrapped or fenced JSON)
 
     Returns:
-        Parsed dict or None if no valid JSON found.
+        Parsed ScoringResult or None if no valid JSON object found.
     """
     if not text:
         return None
 
     # Fast path: LLM returned clean JSON
     try:
-        result = json.loads(text)
-        if isinstance(result, dict):
-            return result
+        result: object = json.loads(text)
+        return _parse_scoring_object(result)
     except json.JSONDecodeError:
         pass
 
@@ -615,20 +852,27 @@ def _parse_scoring_json(text: str) -> Optional[dict]:
             depth -= 1
             if depth == 0:
                 try:
-                    return json.loads(text[start : i + 1])
+                    extracted: object = json.loads(text[start : i + 1])
                 except json.JSONDecodeError:
                     return None
+                return _parse_scoring_object(extracted)
 
     return None
 
 
 # ── Orchestration ─────────────────────────────────────────────────────────
 
+_IMPORTERS: dict[ImportSource, _ImporterSpec] = {
+    ImportSource.CLAUDE_CODE: _ImporterSpec("Claude Code", ClaudeCodeImporter),
+    ImportSource.COPILOT: _ImporterSpec("Copilot", CopilotImporter),
+    ImportSource.HERMES: _ImporterSpec("Hermes Agent", HermesSessionImporter),
+}
+
 
 def build_dataset_from_external(
     skill_name: str,
     skill_text: str,
-    sources: list[str],
+    sources: Sequence[ImportSource | str],
     output_path: Path,
     model: str,
     max_examples: int = 50,
@@ -641,7 +885,7 @@ def build_dataset_from_external(
     Args:
         skill_name: Name of the target skill.
         skill_text: Full text of the SKILL.md file.
-        sources: List of source names ("claude-code", "copilot").
+        sources: Sequence of ImportSource members or source names.
         output_path: Directory to write train/val/holdout JSONL files.
         model: LiteLLM model string for relevance scoring.
         max_examples: Maximum eval examples to generate.
@@ -649,20 +893,15 @@ def build_dataset_from_external(
     Returns:
         EvalDataset with train/val/holdout splits.
     """
-    all_messages = []
+    all_messages: list[ImportedMessage] = []
 
-    importers = {
-        "claude-code": ("Claude Code", ClaudeCodeImporter),
-        "copilot": ("Copilot", CopilotImporter),
-        "hermes": ("Hermes Agent", HermesSessionImporter),
-    }
-
-    for source in sources:
-        if source not in importers:
+    for raw_source in sources:
+        source = ImportSource.parse(raw_source)
+        if source is None:
             continue
-        label, importer_cls = importers[source]
-        console.print(f"\n[bold]Importing from {label}...[/bold]")
-        msgs = importer_cls.extract_messages()
+        spec = _IMPORTERS[source]
+        console.print(f"\n[bold]Importing from {spec.label}...[/bold]")
+        msgs = spec.importer.extract_messages()
         console.print(f"  Found {len(msgs)} messages")
         all_messages.extend(msgs)
 
@@ -758,8 +997,8 @@ def _load_skill_text(skill_name: str, skills_dir: Optional[Path] = None) -> tupl
 @click.command()
 @click.option(
     "--source",
-    type=click.Choice(["claude-code", "copilot", "hermes", "all"]),
-    default="all",
+    type=click.Choice([choice.value for choice in _CliSourceChoice]),
+    default=_CliSourceChoice.ALL.value,
     help="Which tool to import from",
 )
 @click.option("--skill", required=True, help="Skill name to generate eval data for")
@@ -790,17 +1029,17 @@ def main(source, skill, output, model, max_examples, dry_run):
 
     console.print(f"  Loaded skill: {skill_name} ({len(skill_text):,} chars)")
 
-    sources = [source] if source != "all" else ["claude-code", "copilot", "hermes"]
+    choice = _CliSourceChoice.parse(source)
+    if choice is _CliSourceChoice.ALL:
+        selected_sources: list[ImportSource] = list(ImportSource)
+    else:
+        parsed_source = ImportSource.parse(choice.value)
+        selected_sources = [parsed_source] if parsed_source is not None else []
 
     if dry_run:
-        importers = {
-            "claude-code": ClaudeCodeImporter,
-            "copilot": CopilotImporter,
-            "hermes": HermesSessionImporter,
-        }
-        for src in sources:
-            msgs = importers[src].extract_messages()
-            console.print(f"  {src}: {len(msgs)} messages")
+        for src in selected_sources:
+            msgs = _IMPORTERS[src].importer.extract_messages()
+            console.print(f"  {src.value}: {len(msgs)} messages")
         console.print("\n[bold green]DRY RUN — no LLM calls made.[/bold green]")
         return
 
@@ -812,7 +1051,7 @@ def main(source, skill, output, model, max_examples, dry_run):
     build_dataset_from_external(
         skill_name=skill_name,
         skill_text=skill_text,
-        sources=sources,
+        sources=selected_sources,
         output_path=output,
         model=model,
         max_examples=max_examples,
@@ -820,4 +1059,4 @@ def main(source, skill, output, model, max_examples, dry_run):
 
 
 if __name__ == "__main__":
-    main()
+    main()  # pyright: ignore[reportCallIssue]
